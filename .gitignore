@@ -1,0 +1,29 @@
+__pycache__/
+*.py[cod]
+
+# Environment
+.env
+.env.local
+.venv/
+env/
+venv311/
+backend/venv/
+
+# Auth
+auth/storage_state.json
+auth/chrome_profile/
+
+# Generated meeting data
+meetings/meeting_*/
+*.wav
+
+# backend local configs
+backend/.env
+
+# runtime auth/session data
+backend/auth/
+
+# meeting generated data
+backend/data/meetings/meeting_*/
+backend/data/meetings/session_owners.json
+backend/data/meetings/login_logs.json

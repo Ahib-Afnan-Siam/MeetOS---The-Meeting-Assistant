@@ -1,0 +1,33 @@
+{
+  "meetings": [
+    {
+      "id": "c26657812473",
+      "title": "kkkkkkkk",
+      "meet_url": "https://meet.google.com/ttr-mstc-vvm",
+      "start_time": "2026-07-11T04:00:00Z",
+      "duration_minutes": 60,
+      "spoken_language": "bn",
+      "transcript_source": "captions_first",
+      "report_language": "auto",
+      "caption_translation_language": null,
+      "enabled": true,
+      "user_id": 2
+    },
+    {
+      "id": "0244b55cdcb8",
+      "title": "test",
+      "meet_url": "https://meet.google.com/oob-vkdy-nic",
+      "start_time": "2026-07-13T04:00:00Z",
+      "duration_minutes": 60,
+      "spoken_language": "bn",
+      "transcript_source": "captions_first",
+      "report_language": "auto",
+      "caption_translation_language": null,
+      "enabled": true,
+      "user_id": 2
+    }
+  ],
+  "fired": [
+    "c26657812473"
+  ]
+}

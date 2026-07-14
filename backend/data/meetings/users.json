@@ -1,0 +1,20 @@
+[
+  {
+    "user_id": 1,
+    "full_name": "Ahib Afnan Siam",
+    "employee_id": "528446",
+    "email": "ahibafnan99@gmail.com",
+    "department": "MIS",
+    "designation": "SAM",
+    "created_at": "2026-06-18T09:31:21.746415+00:00"
+  },
+  {
+    "user_id": 2,
+    "full_name": "sayem biswas",
+    "employee_id": "564306",
+    "email": "sayembiswas8333@gmail.com",
+    "department": "Mis",
+    "designation": null,
+    "created_at": "2026-07-02T11:33:44.269483+00:00"
+  }
+]
