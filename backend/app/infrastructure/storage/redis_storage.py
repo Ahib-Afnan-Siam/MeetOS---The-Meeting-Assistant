@@ -15,10 +15,14 @@ from typing import Optional
 from app.infrastructure.storage.base import StorageBackend
 from app.infrastructure.utils.models import (
     CaptionEntry,
+    LoginLogEntry,
+    MeetingEmbeddingChunk,
     MeetingMetadata,
+    MeetingParticipant,
     MeetingSummary,
     MeetingInsights,
     ParticipantEvent,
+    ScheduledMeeting,
     Transcript,
 )
 from app.auth.models import UserSignup, UserResponse
@@ -45,6 +49,9 @@ class RedisStorageBackend(StorageBackend):
     async def save_summary(self, session_id: str, summary: MeetingSummary) -> None:
         raise NotImplementedError(_NOT_IMPLEMENTED)
 
+    async def save_quick_summary(self, session_id: str, summary: MeetingSummary) -> None:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
     async def save_insights(self, session_id: str, insights: MeetingInsights) -> None:
         raise NotImplementedError(_NOT_IMPLEMENTED)
 
@@ -63,10 +70,42 @@ class RedisStorageBackend(StorageBackend):
     async def load_summary(self, session_id: str) -> Optional[MeetingSummary]:
         raise NotImplementedError(_NOT_IMPLEMENTED)
 
+    async def load_quick_summary(self, session_id: str) -> Optional[MeetingSummary]:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
     async def load_captions(self, session_id: str) -> list[CaptionEntry]:
         raise NotImplementedError(_NOT_IMPLEMENTED)
 
+    async def load_participant_events(self, session_id: str) -> list[ParticipantEvent]:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
+    async def load_participants(self, session_id: str) -> list[MeetingParticipant]:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
+    async def load_embeddings(self, session_id: str) -> list[MeetingEmbeddingChunk]:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
     async def load_events(self, session_id: str) -> list[dict]:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
+    async def save_session_event(
+        self,
+        session_id: str,
+        event_type: str,
+        payload: dict,
+        *,
+        stage: Optional[str] = None,
+        event_time=None,
+    ) -> None:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
+    async def save_scheduled_meeting(self, meeting: ScheduledMeeting) -> None:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
+    async def load_scheduled_meetings(self) -> list[ScheduledMeeting]:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
+    async def delete_scheduled_meeting(self, session_id: str) -> None:
         raise NotImplementedError(_NOT_IMPLEMENTED)
         
     async def delete_meeting(self, session_id: str) -> None:
@@ -82,4 +121,12 @@ class RedisStorageBackend(StorageBackend):
         raise NotImplementedError(_NOT_IMPLEMENTED)
         
     async def log_login_attempt(self, employee_id: str, success: bool, ip_address: Optional[str] = None) -> None:
+        raise NotImplementedError(_NOT_IMPLEMENTED)
+
+    async def load_login_logs(
+        self,
+        employee_id: Optional[str] = None,
+        *,
+        limit: int = 50,
+    ) -> list[LoginLogEntry]:
         raise NotImplementedError(_NOT_IMPLEMENTED)

@@ -14,10 +14,17 @@ class FileService:
     def __init__(self):
         self.settings = get_settings()
         self.storage = DigitalOceanSpacesProvider()
+
+    def _normalized_prefix(self) -> str:
+        """Return a clean key prefix without leading/trailing slashes."""
+        raw = (self.settings.spaces_key_prefix or "").strip()
+        return raw.strip("/")
         
     def _get_object_key(self, session_id: str, file_name: str) -> str:
-        """Generate the standard object key format: MBOT/<session_id>/<file_name>."""
-        return f"MBOT/{session_id}/{file_name}"
+        """Generate the standard object key format inside the configured prefix."""
+        base_key = f"MBOT/{session_id}/{file_name}"
+        prefix = self._normalized_prefix()
+        return f"{prefix}/{base_key}" if prefix else base_key
         
     async def upload_artifact(
         self,

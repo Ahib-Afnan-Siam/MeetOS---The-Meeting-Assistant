@@ -973,16 +973,7 @@ class PlaywrightBot:
         await self._ensure_teams_av_off(target)
 
         # Step 5: click the final "Join now" button.
-        joined = await self._safe_click_on(
-            target,
-            [
-                'button:has-text("Join now")',
-                'button[data-tid="prejoin-join-button"]',
-                '[role="button"]:has-text("Join now")',
-                'button:has-text("Join meeting")',
-            ],
-            timeout=self._settings.join_timeout_seconds * 1000,
-        )
+        joined = await self._click_teams_join_now(target)
         if not joined:
             try:
                 fail_path = (
@@ -996,14 +987,168 @@ class PlaywrightBot:
                 )
             except Exception:
                 pass
-            raise RuntimeError("Could not find a Join button on the Teams page")
+            raise RuntimeError("Could not click the real Teams Join now button")
         self.log.info("Teams join action submitted")
+        await self._verify_teams_join_request_sent(target)
 
-        # Re-check immediately after clicking Join: Teams sometimes re-enables
-        # camera/mic toggles as the in-call UI loads, before wait_until_admitted
-        # gets a chance to run.
-        await page.wait_for_timeout(2000)
-        await self._ensure_teams_av_off(target)
+    async def _click_teams_join_now(self, target) -> bool:
+        """Click the real enabled Teams "Join now" button."""
+        selectors = [
+            'button[data-tid="prejoin-join-button"]:not([disabled])',
+            'button:has-text("Join now"):not([disabled])',
+            '[role="button"]:has-text("Join now")',
+            'button:has-text("Join meeting"):not([disabled])',
+        ]
+
+        for selector in selectors:
+            try:
+                locator = target.locator(selector).last
+                await locator.wait_for(state="visible", timeout=5000)
+                await locator.scroll_into_view_if_needed()
+                await locator.click(timeout=5000, force=True)
+                self.log.info("Clicked Teams Join button: %s", selector)
+                return True
+            except Exception:
+                continue
+
+        try:
+            clicked = await target.evaluate(
+                """
+                () => {
+                    const visible = (el) => {
+                        const rect = el.getBoundingClientRect();
+                        const style = getComputedStyle(el);
+                        return rect.width > 0 &&
+                            rect.height > 0 &&
+                            style.visibility !== 'hidden' &&
+                            style.display !== 'none';
+                    };
+
+                    const buttons = [...document.querySelectorAll('button, [role="button"]')];
+
+                    for (const btn of buttons) {
+                        const text = (
+                            btn.innerText ||
+                            btn.getAttribute('aria-label') ||
+                            ''
+                        ).toLowerCase();
+                        const disabled = btn.disabled || btn.getAttribute('aria-disabled') === 'true';
+
+                        if (!disabled && visible(btn) &&
+                            (text.includes('join now') || text.includes('join meeting'))) {
+                            btn.click();
+                            return true;
+                        }
+                    }
+
+                    return false;
+                }
+                """
+            )
+            if clicked:
+                self.log.info("Clicked Teams Join button using JS fallback")
+                return True
+        except Exception as exc:
+            self.log.warning("Teams JS Join click failed: %s", exc)
+
+        return False
+
+    async def _teams_join_state(self, target) -> str:
+        """Return `prejoin`, `lobby`, `in_call`, `ended`, or `unknown`."""
+        try:
+            return await target.evaluate(
+                """
+                () => {
+                    const text = (document.body.innerText || '').toLowerCase();
+                    const has = (...items) => items.some((item) => text.includes(item));
+
+                    if (has(
+                        'you left the meeting',
+                        'meeting ended',
+                        'call ended',
+                        'you have been removed'
+                    )) {
+                        return 'ended';
+                    }
+
+                    if (document.querySelector(
+                        '[aria-label*="Leave"], #hangup-button, [data-tid="hangup-leave-btn"]'
+                    )) {
+                        return 'in_call';
+                    }
+
+                    if (has(
+                        'someone in the meeting should let you in',
+                        'when someone lets you in',
+                        'waiting for someone to let you in',
+                        'you are in the lobby',
+                        'you’re in the lobby',
+                        'you will join when someone lets you in',
+                        'we will let people know you are waiting',
+                        'we’ll let people know you’re waiting'
+                    )) {
+                        return 'lobby';
+                    }
+
+                    if (
+                        document.querySelector('input[data-tid="prejoin-display-name-input"]') ||
+                        document.querySelector('button[data-tid="prejoin-join-button"]') ||
+                        has('type your name', 'join now', 'video options')
+                    ) {
+                        return 'prejoin';
+                    }
+
+                    return 'unknown';
+                }
+                """
+            )
+        except Exception as exc:
+            self.log.warning("Teams join-state check failed: %s", exc)
+            return "unknown"
+
+    async def _verify_teams_join_request_sent(self, target) -> None:
+        """Verify the Join click actually moved Teams out of pre-join."""
+        page = self.page
+        assert page is not None
+
+        for attempt in range(1, 8):
+            state = await self._teams_join_state(target)
+
+            if state in ("lobby", "in_call"):
+                self.log.info("Teams join request confirmed: state=%s", state)
+                return
+
+            if state == "ended":
+                raise RuntimeError(
+                    "Teams ended the join flow before reaching the lobby or call."
+                )
+
+            if state == "prejoin":
+                self.log.warning(
+                    "Teams still on pre-join screen after Join click; retrying Join now (%d/7)",
+                    attempt,
+                )
+                await self._click_teams_join_now(target)
+                await page.wait_for_timeout(2500)
+                continue
+
+            self.log.info(
+                "Teams join state unclear after Join click; waiting (%d/7)",
+                attempt,
+            )
+            await page.wait_for_timeout(2500)
+
+        fail_path = Path(tempfile.gettempdir()) / f"teams_join_not_sent_{self.session_id}.png"
+        try:
+            await page.screenshot(path=str(fail_path), full_page=True)
+            self.log.error("Teams join request was not sent. Screenshot: %s", fail_path)
+        except Exception:
+            pass
+
+        raise RuntimeError(
+            "Teams Join Now did not leave the pre-join screen. "
+            "The host will not receive an approval request until this succeeds."
+        )
 
     async def _ensure_teams_av_off(self, target) -> None:
         """Turn off mic/camera, if currently on (Teams pre-join or in-call).

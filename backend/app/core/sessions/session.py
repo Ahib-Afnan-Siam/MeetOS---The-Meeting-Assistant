@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 from typing import Optional
 
-from app.core.sessions.event_log import SessionEvent, SessionEventLog
 from app.services.automation.playwright_bot import PlaywrightBot
 from app.services.captions.caption_listener import CaptionListener
 from app.infrastructure.config import get_settings
@@ -35,7 +34,13 @@ from app.services.tracker.participant_tracker import ParticipantTracker
 from app.services.transcriber.whisper_service import WhisperService
 from app.infrastructure.utils.language import resolve_report_language
 from app.infrastructure.utils.logger import session_logger
-from app.infrastructure.utils.models import MeetingSummary, ScheduledMeeting, SessionState, Transcript
+from app.infrastructure.utils.models import (
+    MeetingSummary,
+    ParticipantAction,
+    ScheduledMeeting,
+    SessionState,
+    Transcript,
+)
 from app.infrastructure.utils.models import utcnow
 
 
@@ -57,7 +62,8 @@ class Session:
         self._dir.mkdir(parents=True, exist_ok=True)
 
         # -- Observability (Phase 5A) -------------------------------- #
-        self._event_log = SessionEventLog(self._dir)
+        self._pending_event_tasks: set[asyncio.Task] = set()
+        self._pending_metadata_tasks: set[asyncio.Task] = set()
         self._stage_started_at: Optional[object] = None   # datetime | None
         self._last_progress_at: Optional[object] = None   # datetime | None
         self._stage_history: dict[str, float] = {}        # stage -> seconds spent
@@ -82,6 +88,7 @@ class Session:
     # ------------------------------------------------------------------ #
     async def run(self) -> None:
         """Execute the complete pipeline. Never raises to the caller."""
+        await self._persist_metadata()
         self._emit_event("INFO", {"message": "Session started", "title": self.meeting.title})
         # Start the watchdog background task (log-only, never blocks pipeline).
         watchdog_task: Optional[asyncio.Task] = None
@@ -110,6 +117,8 @@ class Session:
             await self._safe_teardown()
             await self._persist_metadata()
             self._emit_event("INFO", {"message": "Session ended", "final_state": self.state.value})
+            await self._flush_metadata_tasks()
+            await self._flush_event_tasks()
 
     def request_stop(self) -> None:
         """Ask the session to leave the meeting at the next opportunity."""
@@ -120,6 +129,7 @@ class Session:
         """Lightweight live status for the dashboard."""
         return {
             "session_id": self.session_id,
+            "user_id": self.user_id,
             "title": self.meeting.title,
             "state": self.state.value,
             "participants": self._tracker.unique_participants if self._tracker else [],
@@ -157,14 +167,18 @@ class Session:
 
             self._metadata.mark_started()
             self._set_state(SessionState.ACTIVE)
+            transcript_mode = self.meeting.transcript_source or "captions_first"
 
             # Spin up the live collectors. Each runs as its own task.
             self._tracker = ParticipantTracker(self.session_id, page)
             self._captions = CaptionListener(self.session_id, page)
-            # Caption-only mode: no audio recorder, no audio.wav, no Whisper.
+            # Temporarily disable the PyAudio recorder for caption-driven
+            # meetings. We still keep the AudioRecorder/Whisper code in the
+            # codebase for future `whisper_first` sessions.
             self._recorder = (
                 AudioRecorder(self.session_id, self._dir / "audio.wav")
-                if self._settings.audio_recording_enabled else None
+                if self._settings.audio_recording_enabled and transcript_mode == "whisper_first"
+                else None
             )
 
             self.log.info(
@@ -189,7 +203,10 @@ class Session:
                 await self._recorder.start()
                 self.log.info("AudioRecorder started successfully")
             else:
-                self.log.warning("AudioRecorder is disabled by configuration")
+                self.log.info(
+                    "AudioRecorder skipped for transcript_source=%s",
+                    transcript_mode,
+                )
 
             self._emit_event("STAGE_PROGRESS", {
                 "step": "collectors_started",
@@ -197,7 +214,11 @@ class Session:
                 "recorder": self._recorder is not None,
             })
 
-            if self.meeting.spoken_language:
+            if (
+                self.meeting.spoken_language
+                and self._bot
+                and self._bot.platform == "meet"
+            ):
                 self._caption_language_task = asyncio.create_task(
                     self._configure_caption_language_when_ready(),
                     name=f"caption-language-{self.session_id}",
@@ -245,13 +266,6 @@ class Session:
         await self.storage.save_participants(self.session_id, self._tracker.events)
         await self.storage.save_captions(self.session_id, self._captions.captions)
         
-        # Save audio file metadata to storage if backend supports it
-        if hasattr(self.storage, "save_file") and self._recorder and self._recorder.has_audio:
-            try:
-                await self.storage.save_file(self.session_id, self._dir / "audio.wav", "audio")
-            except Exception as e:
-                self.log.warning("Failed to save audio file metadata: %s", e)
-
     async def _wait_for_meeting_end(self) -> None:
         """Block until the meeting ends, max duration elapses, or stop is asked."""
         assert self._bot is not None
@@ -260,14 +274,18 @@ class Session:
         ) * 60
         elapsed = 0
         check_interval = 10
-        # "Everyone left" auto-leave: once the meeting has actually had other
-        # people (peak >= 2), and then BOTH independent signals agree that
-        # only the bot remains — (a) a fresh People-panel roster showing <= 1
-        # person, and (b) <= 1 visible video tile — for a continuous grace
-        # period, the bot leaves on its own instead of sitting alone until
-        # the max-duration timeout.
+        # Meet auto-leave policy:
+        # - if at least one human is still present, stay in the meeting
+        # - if everybody leaves and only the bot remains, leave after 60s
+        # - if nobody ever joins after admission, leave after 5 minutes
+        #
+        # The People panel and visible video tiles are independent signals.
+        # Treat the roster count as "other humans present" because the bot's
+        # own "You" row is intentionally filtered out by ParticipantTracker.
         ALONE_GRACE_SECONDS = 60
+        NEVER_JOINED_GRACE_SECONDS = 300
         alone_seconds = 0
+        never_joined_seconds = 0
         # Teams-only guard: only start counting "alone" after the bot has seen
         # at least 2 participants at some point. Prevents an immediate leave if
         # the bot is admitted a moment before the other person's tile renders.
@@ -367,42 +385,72 @@ class Session:
                     # unreadable poll cannot prevent the leave from firing.
                 except Exception:
                     alone_seconds = 0
-            elif self._tracker and self._tracker.peak_count >= 2:
+            elif self._tracker:
                 try:
+                    saw_any_join = any(
+                        getattr(e, "action", None) == ParticipantAction.JOIN
+                        for e in getattr(self._tracker, "events", [])
+                    )
                     roster_fresh = (
                         self._tracker.roster_age_seconds is not None
                         and self._tracker.roster_age_seconds < 30
                     )
-                    roster_alone = self._tracker.dom_present_count <= 1
+                    roster_other_humans = self._tracker.dom_present_count
                     tiles = await self._tracker.visible_tile_count()
-                    tiles_alone = tiles is not None and tiles <= 1
-                    # The video-tile count is queried directly against
-                    # [data-participant-id] and does NOT depend on the
-                    # People panel being open at all — unlike the DOM
-                    # roster, it can never go stale just because a selector
-                    # or button-label match failed. Treat it as the primary
-                    # trustworthy signal: require it to say "alone", and use
-                    # the roster only to CONFIRM when it's actually fresh —
-                    # never to veto tiles_alone just because the roster
-                    # happens to be stale. Requiring roster_fresh as a hard
-                    # AND condition here previously meant a single broken
-                    # panel-open attempt could freeze the roster forever and
-                    # block this whole feature from ever firing.
-                    if tiles_alone and (not roster_fresh or roster_alone):
+                    roster_only_bot = roster_other_humans == 0 if roster_fresh else None
+                    tiles_only_bot = tiles <= 1 if tiles is not None else None
+
+                    # A reliable "human present" signal from either source
+                    # should always veto both auto-leave timers.
+                    humans_present_now = (
+                        roster_only_bot is False or tiles_only_bot is False
+                    )
+
+                    # A bot-only state is valid when at least one source says
+                    # "only the bot remains" and the other source does not
+                    # contradict it. This keeps the dual-signal design while
+                    # still tolerating one missing/stale source.
+                    bot_only_now = not humans_present_now and (
+                        roster_only_bot is True or tiles_only_bot is True
+                    )
+
+                    if saw_any_join and bot_only_now:
                         alone_seconds += check_interval
+                        never_joined_seconds = 0
                         self.log.info(
-                            "Alone in meeting for %ds (leave at %ds)",
-                            alone_seconds, ALONE_GRACE_SECONDS,
+                            "Bot alone in meeting for %ds (leave at %ds, roster_other_humans=%s, tiles=%s)",
+                            alone_seconds,
+                            ALONE_GRACE_SECONDS,
+                            roster_other_humans if roster_fresh else "stale",
+                            tiles,
                         )
                         if alone_seconds >= ALONE_GRACE_SECONDS:
                             self.log.info(
                                 "Ending capture: everyone else left the meeting"
                             )
                             return
+                    elif not saw_any_join and bot_only_now:
+                        never_joined_seconds += check_interval
+                        alone_seconds = 0
+                        self.log.info(
+                            "Nobody has joined yet for %ds (leave at %ds, roster_other_humans=%s, tiles=%s)",
+                            never_joined_seconds,
+                            NEVER_JOINED_GRACE_SECONDS,
+                            roster_other_humans if roster_fresh else "stale",
+                            tiles,
+                        )
+                        if never_joined_seconds >= NEVER_JOINED_GRACE_SECONDS:
+                            self.log.info(
+                                "Ending capture: nobody ever joined the meeting"
+                            )
+                            return
                     else:
                         alone_seconds = 0
+                        if humans_present_now:
+                            never_joined_seconds = 0
                 except Exception:
                     alone_seconds = 0
+                    never_joined_seconds = 0
             try:
                 await asyncio.wait_for(self._stop_requested.wait(), timeout=check_interval)
             except asyncio.TimeoutError:
@@ -429,11 +477,20 @@ class Session:
                 "segments": len(transcript.segments),
                 "source": "captions"
             })
-        elif mode == "captions_only":
-            raise RuntimeError(
-                "No captions were captured in captions-only mode. Nothing to transcribe. "
-                "Check that Meet captions actually turned on and the caption language is set."
+        elif mode in ("captions_first", "captions_only"):
+            # Caption-driven meetings should finish gracefully even when Meet
+            # shows zero usable caption lines. We intentionally do not fall
+            # back to Whisper here.
+            self.log.warning(
+                "No captions were captured in caption-driven mode; continuing with an empty transcript"
             )
+            transcript = Transcript()
+            self._metadata.transcript_source = "captions"
+            self._emit_event("STAGE_PROGRESS", {
+                "step": "captions_empty",
+                "segments": 0,
+                "source": "captions",
+            })
         else:
             if not self._settings.audio_recording_enabled:
                 raise RuntimeError(
@@ -480,6 +537,11 @@ class Session:
         )
 
         await self.storage.save_transcript(self.session_id, transcript)
+        if hasattr(self.storage, "save_file") and self._recorder and self._recorder.has_audio:
+            try:
+                await self.storage.save_file(self.session_id, audio_path, "audio")
+            except Exception as e:
+                self.log.warning("Failed to save audio file metadata: %s", e)
         return transcript
 
     async def _summarize(self, transcript: Transcript) -> MeetingSummary:
@@ -516,51 +578,9 @@ class Session:
             insights = InsightsService(self.session_id).generate(self._captions.captions)
             await self.storage.save_insights(self.session_id, insights)
             self.log.info("Insights generated and saved")
-        
-        # Render the human-readable management report next to summary.json.
-        try:
-            from app.services.summary.report_builder import build_report
-
-            metadata = self._metadata.build(self._tracker, self.state, self.error)
-            report_md = build_report(
-                metadata,
-                summary,
-                participant_events=self._tracker.events if self._tracker else None,
-            )
-            report_md_path = self._dir / "report.md"
-            report_md_path.write_text(report_md, encoding="utf-8")
-            self.log.info("Management report written to %s", report_md_path)
-            
-            # Save report.md metadata if backend supports it
-            if hasattr(self.storage, "save_file"):
-                try:
-                    await self.storage.save_file(self.session_id, report_md_path, "report_md")
-                except Exception as e:
-                    self.log.warning("Failed to save report.md metadata: %s", e)
-        except Exception as exc:
-            self.log.error("Failed to write report.md: %s", exc)
-        # Render the management PDF so the dashboard can serve it instantly.
-        # Failure here must never fail the session.
-        try:
-            from app.services.report.report_service import ReportService
-
-            metadata = self._metadata.build(self._tracker, self.state, self.error)
-            report_pdf_path = self._dir / "report.pdf"
-            await ReportService().build(
-                metadata,
-                summary,
-                report_pdf_path,
-                participant_events=self._tracker.events if self._tracker else None,
-            )
-            
-            # Save report.pdf metadata if backend supports it
-            if hasattr(self.storage, "save_file"):
-                try:
-                    await self.storage.save_file(self.session_id, report_pdf_path, "report_pdf")
-                except Exception as e:
-                    self.log.warning("Failed to save report.pdf metadata: %s", e)
-        except Exception as exc:
-            self.log.warning("PDF report generation failed: %s", exc)
+        self.log.info(
+            "Report files will be generated on demand from saved summary JSON"
+        )
         return summary
 
     # ------------------------------------------------------------------ #
@@ -576,20 +596,41 @@ class Session:
         self._stage_started_at = now
         self._last_progress_at = now
         self.log.info("State -> %s", state.value)
+        self._queue_metadata_persist()
         self._emit_event("STATE_CHANGE", {"to": state.value})
 
     def _emit_event(self, event_type: str, payload: dict) -> None:
-        """Write a structured event to the persistent JSONL log.
+        """Persist a structured event without blocking the session pipeline."""
+        task = asyncio.create_task(
+            self.storage.save_session_event(
+                self.session_id,
+                event_type,
+                payload,
+                stage=self.state.value if self.state else None,
+                event_time=utcnow(),
+            ),
+            name=f"event-{self.session_id}-{event_type.lower()}",
+        )
+        self._pending_event_tasks.add(task)
+        task.add_done_callback(self._pending_event_tasks.discard)
 
-        Fire-and-forget: OSError is swallowed so logging never breaks
-        the pipeline.
-        """
-        self._event_log.emit(SessionEvent(
-            session_id=self.session_id,
-            stage=self.state.value if self.state else None,
-            event_type=event_type,
-            payload=payload,
-        ))
+    async def _flush_event_tasks(self) -> None:
+        if not self._pending_event_tasks:
+            return
+        await asyncio.gather(*list(self._pending_event_tasks), return_exceptions=True)
+
+    def _queue_metadata_persist(self) -> None:
+        task = asyncio.create_task(
+            self._persist_metadata(),
+            name=f"metadata-{self.session_id}-{self.state.value}",
+        )
+        self._pending_metadata_tasks.add(task)
+        task.add_done_callback(self._pending_metadata_tasks.discard)
+
+    async def _flush_metadata_tasks(self) -> None:
+        if not self._pending_metadata_tasks:
+            return
+        await asyncio.gather(*list(self._pending_metadata_tasks), return_exceptions=True)
 
     async def _configure_caption_language_when_ready(self) -> None:
         """Set the Meet spoken-caption language without delaying recording."""

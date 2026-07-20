@@ -16,15 +16,31 @@ class DigitalOceanSpacesProvider(ObjectStorageProvider):
 
     def __init__(self):
         self.settings = get_settings()
+        missing = []
+        if not self.settings.spaces_access_key:
+            missing.append("SPACES_ACCESS_KEY")
+        if not self.settings.spaces_secret_key:
+            missing.append("SPACES_SECRET_KEY")
+        if not self.settings.spaces_bucket:
+            missing.append("SPACES_BUCKET")
+        if not self.settings.spaces_endpoint:
+            missing.append("SPACES_ENDPOINT")
+        if missing:
+            raise RuntimeError(
+                "Object storage is not configured. Missing: " + ", ".join(missing)
+            )
         self._client = None
 
     @property
     def client(self):
         """Lazy-initialized boto3 client for DigitalOcean Spaces."""
         if not self._client:
+            endpoint = self.settings.spaces_endpoint.strip()
+            if endpoint.endswith("/"):
+                endpoint = endpoint[:-1]
             self._client = boto3.client(
                 "s3",
-                endpoint_url=self.settings.spaces_endpoint,
+                endpoint_url=endpoint,
                 aws_access_key_id=self.settings.spaces_access_key,
                 aws_secret_access_key=self.settings.spaces_secret_key,
             )

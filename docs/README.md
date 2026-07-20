@@ -327,7 +327,7 @@ See `backend/app/infrastructure/config.py` for the full list (40+ settings).
 ```bash
 cd backend
 py -3.11 -m venv venv 
-.\venv\Scripts\activate   
+.\venv\Scripts\activate
 pip install -r requirements.txt
 playwright install chrome
 

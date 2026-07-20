@@ -16,33 +16,56 @@ import oracledb
 from app.infrastructure.config import get_settings
 from app.infrastructure.storage.base import StorageBackend
 from app.services.file_service import FileService
-from app.core.sessions.event_log import SessionEventLog
 from app.infrastructure.utils.helpers import run_blocking
 from app.infrastructure.utils.models import (
     CaptionEntry,
+    LoginLogEntry,
+    MeetingEmbeddingChunk,
     MeetingMetadata,
+    MeetingParticipant,
     MeetingSummary,
     MeetingInsights,
     ParticipantEvent,
+    ScheduledMeeting,
     Transcript,
 )
 from app.auth.models import UserSignup, UserResponse
 
 
 def utc_to_local(utc_dt: datetime) -> datetime:
-    """Convert UTC datetime to naive local datetime for Oracle."""
+    """Convert an aware datetime to naive UTC for Oracle TIMESTAMP columns."""
     if utc_dt.tzinfo:
-        return utc_dt.astimezone().replace(tzinfo=None)
+        return utc_dt.astimezone(timezone.utc).replace(tzinfo=None)
     return utc_dt
 
 
 def _get_sync_connection(settings):
     """Get a synchronous Oracle connection (avoids async thin driver bugs)."""
-    return oracledb.connect(
+    missing = []
+    if not getattr(settings, "oracle_user", ""):
+        missing.append("ORACLE_USER")
+    if not getattr(settings, "oracle_password", ""):
+        missing.append("ORACLE_PASSWORD")
+    if not getattr(settings, "computed_oracle_dsn", ""):
+        missing.append("ORACLE_DSN (or ORACLE_HOST + ORACLE_SERVICE)")
+    if missing:
+        raise RuntimeError(
+            "Oracle storage backend selected but Oracle connection settings are missing: "
+            + ", ".join(missing)
+        )
+
+    conn = oracledb.connect(
         user=settings.oracle_user,
         password=settings.oracle_password,
         dsn=settings.computed_oracle_dsn,
     )
+
+    cursor = conn.cursor()
+    try:
+        cursor.execute("ALTER SESSION SET TIME_ZONE = 'UTC'")
+    finally:
+        cursor.close()
+    return conn
 
 
 class Oracle26aiStorageBackend(StorageBackend):
@@ -218,7 +241,12 @@ class Oracle26aiStorageBackend(StorageBackend):
                     "duration_seconds": metadata.duration_seconds,
                     "unique_participants": metadata.unique_participants,
                     "peak_participant_count": metadata.peak_participant_count,
+                    "spoken_language": metadata.spoken_language,
+                    "report_language": metadata.report_language,
                     "error": metadata.error,
+                    "audio_rms": metadata.audio_rms,
+                    "audio_duration": metadata.audio_duration,
+                    "audio_is_silent": metadata.audio_is_silent,
                     "transcript_source": metadata.transcript_source,
                 }
 
@@ -390,7 +418,12 @@ class Oracle26aiStorageBackend(StorageBackend):
                         INSERT INTO captions (session_id, timestamp_sec, speaker, text)
                         VALUES (:1, :2, :3, :4)
                         """,
-                        [session_id, idx, caption.speaker, caption.text],
+                        [
+                            session_id,
+                            caption.timestamp.timestamp() if caption.timestamp else idx,
+                            caption.speaker,
+                            caption.text,
+                        ],
                     )
                 conn.commit()
             finally:
@@ -437,6 +470,40 @@ class Oracle26aiStorageBackend(StorageBackend):
                         """,
                         [session_id, full_text, json.dumps(transcript_json), word_count],
                     )
+
+                # Keep the vector-ready table populated even before a true
+                # embedding model is introduced in the application layer.
+                cursor.execute(
+                    "DELETE FROM meeting_embeddings WHERE session_id = :1",
+                    [session_id],
+                )
+                for idx, seg in enumerate(transcript.segments):
+                    content_text = (seg.text or "").strip()
+                    if not content_text:
+                        continue
+                    cursor.execute(
+                        """
+                        INSERT INTO meeting_embeddings (
+                            session_id, chunk_index, start_sec, end_sec, token_count,
+                            content_type, content_text, model_provider, model_name,
+                            embedding_dimension, embedding
+                        )
+                        VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11)
+                        """,
+                        [
+                            session_id,
+                            idx,
+                            seg.start,
+                            seg.end,
+                            len(content_text.split()),
+                            "transcript_segment",
+                            content_text,
+                            "pending",
+                            "pending_embedding",
+                            0,
+                            json.dumps([]),
+                        ],
+                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -462,6 +529,33 @@ class Oracle26aiStorageBackend(StorageBackend):
                     """
                     INSERT INTO ai_artifacts (session_id, artifact_type, status, version, payload)
                     VALUES (:1, 'summary', 'COMPLETED', :2, :3)
+                    """,
+                    [session_id, next_version, json.dumps(payload_json)],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        await run_blocking(_sync)
+
+    async def save_quick_summary(self, session_id: str, summary: MeetingSummary) -> None:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                payload_json = summary.model_dump(exclude={"session_id"})
+                payload_json["generated_at"] = payload_json["generated_at"].isoformat()
+
+                cursor.execute(
+                    "SELECT version FROM ai_artifacts WHERE session_id = :1 AND artifact_type = 'quick_summary' ORDER BY version DESC FETCH FIRST 1 ROW ONLY",
+                    [session_id],
+                )
+                latest = cursor.fetchone()
+                next_version = (latest[0] + 1) if latest else 1
+
+                cursor.execute(
+                    """
+                    INSERT INTO ai_artifacts (session_id, artifact_type, status, version, payload)
+                    VALUES (:1, 'quick_summary', 'COMPLETED', :2, :3)
                     """,
                     [session_id, next_version, json.dumps(payload_json)],
                 )
@@ -536,12 +630,25 @@ class Oracle26aiStorageBackend(StorageBackend):
                 cursor = conn.cursor()
                 if user_id is not None:
                     cursor.execute(
-                        "SELECT session_id FROM meetings WHERE created_by_user_id = :1 ORDER BY created_at DESC",
+                        """
+                        SELECT session_id
+                        FROM meetings
+                        WHERE created_by_user_id = :1
+                          AND deleted_at IS NULL
+                          AND status <> 'PENDING'
+                        ORDER BY created_at DESC
+                        """,
                         [user_id],
                     )
                 else:
                     cursor.execute(
-                        "SELECT session_id FROM meetings ORDER BY created_at DESC",
+                        """
+                        SELECT session_id
+                        FROM meetings
+                        WHERE deleted_at IS NULL
+                          AND status <> 'PENDING'
+                        ORDER BY created_at DESC
+                        """,
                     )
                 rows = cursor.fetchall()
                 return [row[0] for row in rows]
@@ -589,9 +696,14 @@ class Oracle26aiStorageBackend(StorageBackend):
                     actual_end=datetime.fromisoformat(metadata_dict["actual_end"]).replace(tzinfo=timezone.utc) if metadata_dict.get("actual_end") else None,
                     duration_seconds=metadata_dict.get("duration_seconds", 0.0),
                     language=language,
+                    spoken_language=metadata_dict.get("spoken_language"),
+                    report_language=metadata_dict.get("report_language"),
                     unique_participants=metadata_dict.get("unique_participants", []),
                     peak_participant_count=metadata_dict.get("peak_participant_count", 0),
                     error=metadata_dict.get("error"),
+                    audio_rms=metadata_dict.get("audio_rms"),
+                    audio_duration=metadata_dict.get("audio_duration"),
+                    audio_is_silent=metadata_dict.get("audio_is_silent"),
                     transcript_source=metadata_dict.get("transcript_source"),
                 )
             finally:
@@ -659,30 +771,376 @@ class Oracle26aiStorageBackend(StorageBackend):
                 conn.close()
         return await run_blocking(_sync)
 
+    async def load_quick_summary(self, session_id: str) -> Optional[MeetingSummary]:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT payload FROM ai_artifacts WHERE session_id = :1 AND artifact_type = 'quick_summary' ORDER BY version DESC FETCH FIRST 1 ROW ONLY",
+                    [session_id],
+                )
+                row = cursor.fetchone()
+                if not row or not row[0]:
+                    return None
+
+                payload_col = row[0]
+                payload_str = payload_col.read() if hasattr(payload_col, "read") else payload_col
+                summary_dict = payload_str if isinstance(payload_str, dict) else (json.loads(payload_str) if payload_str else {})
+                summary_dict["session_id"] = session_id
+                summary_dict["generated_at"] = datetime.fromisoformat(summary_dict["generated_at"]).replace(tzinfo=timezone.utc)
+
+                from app.infrastructure.utils.models import ActionItem
+
+                summary_dict["action_items"] = [ActionItem(**ai) for ai in summary_dict.get("action_items", [])]
+                return MeetingSummary(**summary_dict)
+            finally:
+                conn.close()
+        return await run_blocking(_sync)
+
     async def load_captions(self, session_id: str) -> list[CaptionEntry]:
         def _sync():
             conn = _get_sync_connection(self.settings)
             try:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT speaker, text FROM captions WHERE session_id = :1 ORDER BY caption_id",
+                    "SELECT timestamp_sec, speaker, text FROM captions WHERE session_id = :1 ORDER BY caption_id",
                     [session_id],
                 )
                 rows = cursor.fetchall()
                 captions = []
-                for speaker, text in rows:
-                    captions.append(CaptionEntry(speaker=speaker or "Unknown", text=text))
+                for timestamp_sec, speaker, text in rows:
+                    timestamp = (
+                        datetime.fromtimestamp(float(timestamp_sec), tz=timezone.utc)
+                        if timestamp_sec is not None else datetime.now(timezone.utc)
+                    )
+                    captions.append(
+                        CaptionEntry(
+                            speaker=speaker or "Unknown",
+                            text=text,
+                            timestamp=timestamp,
+                        )
+                    )
                 return captions
             finally:
                 conn.close()
         return await run_blocking(_sync)
 
+    async def load_participant_events(self, session_id: str) -> list[ParticipantEvent]:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT participant_name, event_type, event_time
+                    FROM participant_timeline
+                    WHERE session_id = :1
+                    ORDER BY event_time
+                    """,
+                    [session_id],
+                )
+                rows = cursor.fetchall()
+                events: list[ParticipantEvent] = []
+                for participant_name, event_type, event_time in rows:
+                    ts = event_time.replace(tzinfo=timezone.utc) if event_time and event_time.tzinfo is None else event_time
+                    events.append(
+                        ParticipantEvent(
+                            name=participant_name,
+                            action=event_type.lower(),
+                            timestamp=ts or datetime.now(timezone.utc),
+                        )
+                    )
+                return events
+            finally:
+                conn.close()
+        return await run_blocking(_sync)
+
+    async def load_participants(self, session_id: str) -> list[MeetingParticipant]:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT participant_name, first_seen, last_seen, source
+                    FROM participants
+                    WHERE session_id = :1
+                    ORDER BY first_seen, participant_name
+                    """,
+                    [session_id],
+                )
+                rows = cursor.fetchall()
+                participants = []
+                for participant_name, first_seen, last_seen, source in rows:
+                    first = first_seen.replace(tzinfo=timezone.utc) if first_seen and first_seen.tzinfo is None else first_seen
+                    last = last_seen.replace(tzinfo=timezone.utc) if last_seen and last_seen.tzinfo is None else last_seen
+                    participants.append(
+                        MeetingParticipant(
+                            name=participant_name,
+                            first_seen=first,
+                            last_seen=last,
+                            source=source,
+                        )
+                    )
+                return participants
+            finally:
+                conn.close()
+        return await run_blocking(_sync)
+
+    async def load_embeddings(self, session_id: str) -> list[MeetingEmbeddingChunk]:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT chunk_index, start_sec, end_sec, token_count, content_type,
+                           content_text, model_provider, model_name, embedding_dimension,
+                           embedding, created_at
+                    FROM meeting_embeddings
+                    WHERE session_id = :1
+                    ORDER BY chunk_index
+                    """,
+                    [session_id],
+                )
+                rows = cursor.fetchall()
+                chunks = []
+                for row in rows:
+                    (
+                        chunk_index,
+                        start_sec,
+                        end_sec,
+                        token_count,
+                        content_type,
+                        content_text,
+                        model_provider,
+                        model_name,
+                        embedding_dimension,
+                        embedding_col,
+                        created_at,
+                    ) = row
+                    embedding_str = embedding_col.read() if hasattr(embedding_col, "read") else embedding_col
+                    embedding = embedding_str if isinstance(embedding_str, list) else (json.loads(embedding_str) if embedding_str else [])
+                    created = created_at.replace(tzinfo=timezone.utc) if created_at and created_at.tzinfo is None else created_at
+                    chunks.append(
+                        MeetingEmbeddingChunk(
+                            chunk_index=chunk_index,
+                            start_sec=float(start_sec) if start_sec is not None else None,
+                            end_sec=float(end_sec) if end_sec is not None else None,
+                            token_count=int(token_count) if token_count is not None else None,
+                            content_type=content_type,
+                            content_text=content_text.read() if hasattr(content_text, "read") else (content_text or ""),
+                            model_provider=model_provider,
+                            model_name=model_name,
+                            embedding_dimension=int(embedding_dimension) if embedding_dimension is not None else None,
+                            embedding=[float(value) for value in embedding],
+                            created_at=created,
+                        )
+                    )
+                return chunks
+            finally:
+                conn.close()
+        return await run_blocking(_sync)
+
     async def load_events(self, session_id: str) -> list[dict]:
-        """Load the persistent session event log (always local events.jsonl)."""
-        event_log = SessionEventLog(self.settings.session_dir(session_id))
-        if not event_log.path.exists():
-            return []
-        return [e.model_dump(mode="json") for e in event_log.read_all()]
+        """Load the persistent session event log from Oracle."""
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT event_time, event_type, details
+                    FROM session_events
+                    WHERE session_id = :1
+                    ORDER BY event_time, event_id
+                    """,
+                    [session_id],
+                )
+                rows = cursor.fetchall()
+                events = []
+                for event_time, event_type, details_col in rows:
+                    details_str = details_col.read() if hasattr(details_col, "read") else details_col
+                    details = details_str if isinstance(details_str, dict) else (json.loads(details_str) if details_str else {})
+                    ts = event_time.replace(tzinfo=timezone.utc) if event_time and event_time.tzinfo is None else event_time
+                    events.append(
+                        {
+                            "session_id": session_id,
+                            "timestamp": (ts or datetime.now(timezone.utc)).isoformat(),
+                            "stage": details.get("stage"),
+                            "event_type": event_type,
+                            "payload": details.get("payload", {}),
+                        }
+                    )
+                return events
+            finally:
+                conn.close()
+        return await run_blocking(_sync)
+
+    async def save_session_event(
+        self,
+        session_id: str,
+        event_type: str,
+        payload: dict,
+        *,
+        stage: Optional[str] = None,
+        event_time: Optional[datetime] = None,
+    ) -> None:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    INSERT INTO session_events (session_id, event_time, event_type, details)
+                    VALUES (:1, :2, :3, :4)
+                    """,
+                    [
+                        session_id,
+                        utc_to_local(event_time or datetime.now(timezone.utc)),
+                        event_type,
+                        json.dumps({"stage": stage, "payload": payload}),
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        await run_blocking(_sync)
+
+    async def save_scheduled_meeting(self, meeting: ScheduledMeeting) -> None:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                metadata_json = {
+                    "scheduled_start": meeting.start_time.isoformat(),
+                    "duration_minutes": meeting.duration_minutes,
+                    "spoken_language": meeting.spoken_language,
+                    "report_language": meeting.report_language,
+                    "transcript_source": meeting.transcript_source,
+                    "caption_translation_language": meeting.caption_translation_language,
+                    "enabled": meeting.enabled,
+                }
+
+                cursor.execute(
+                    "SELECT session_id FROM meetings WHERE session_id = :1",
+                    [meeting.id],
+                )
+                exists = cursor.fetchone()
+
+                values = [
+                    meeting.title,
+                    meeting.meet_url,
+                    utc_to_local(meeting.start_time),
+                    meeting.spoken_language,
+                    json.dumps(metadata_json),
+                    meeting.user_id,
+                    meeting.id,
+                ]
+
+                if exists:
+                    cursor.execute(
+                        """
+                        UPDATE meetings
+                        SET title = :1,
+                            meet_url = :2,
+                            status = 'PENDING',
+                            scheduled_at = :3,
+                            language_requested = :4,
+                            metadata = :5,
+                            created_by_user_id = :6,
+                            deleted_at = NULL,
+                            updated_at = SYSTIMESTAMP
+                        WHERE session_id = :7
+                        """,
+                        values,
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        INSERT INTO meetings (
+                            session_id, title, meet_url, status, scheduled_at,
+                            language_requested, metadata, created_by_user_id
+                        ) VALUES (:1, :2, :3, 'PENDING', :4, :5, :6, :7)
+                        """,
+                        [
+                            meeting.id,
+                            meeting.title,
+                            meeting.meet_url,
+                            utc_to_local(meeting.start_time),
+                            meeting.spoken_language,
+                            json.dumps(metadata_json),
+                            meeting.user_id,
+                        ],
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        await run_blocking(_sync)
+
+    async def load_scheduled_meetings(self) -> list[ScheduledMeeting]:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT session_id, title, meet_url, scheduled_at, metadata, created_by_user_id
+                    FROM meetings
+                    WHERE status = 'PENDING' AND deleted_at IS NULL
+                    ORDER BY scheduled_at
+                    """
+                )
+                rows = cursor.fetchall()
+                meetings = []
+                for session_id, title, meet_url, scheduled_at, metadata_col, user_id in rows:
+                    metadata_str = metadata_col.read() if hasattr(metadata_col, "read") else metadata_col
+                    metadata_dict = metadata_str if isinstance(metadata_str, dict) else (json.loads(metadata_str) if metadata_str else {})
+                    start_time = scheduled_at.replace(tzinfo=timezone.utc) if scheduled_at and scheduled_at.tzinfo is None else scheduled_at
+                    if start_time is None and metadata_dict.get("scheduled_start"):
+                        start_time = datetime.fromisoformat(metadata_dict["scheduled_start"]).replace(tzinfo=timezone.utc)
+                    if start_time is None:
+                        continue
+                    meetings.append(
+                        ScheduledMeeting(
+                            id=session_id,
+                            title=title,
+                            meet_url=meet_url,
+                            start_time=start_time,
+                            duration_minutes=int(metadata_dict.get("duration_minutes") or 60),
+                            spoken_language=metadata_dict.get("spoken_language"),
+                            transcript_source=metadata_dict.get("transcript_source") or "captions_first",
+                            report_language=metadata_dict.get("report_language") or "auto",
+                            caption_translation_language=metadata_dict.get("caption_translation_language"),
+                            enabled=bool(metadata_dict.get("enabled", True)),
+                            user_id=user_id,
+                        )
+                    )
+                return meetings
+            finally:
+                conn.close()
+        return await run_blocking(_sync)
+
+    async def delete_scheduled_meeting(self, session_id: str) -> None:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    UPDATE meetings
+                    SET status = 'CANCELLED',
+                        deleted_at = SYSTIMESTAMP,
+                        updated_at = SYSTIMESTAMP
+                    WHERE session_id = :1 AND status = 'PENDING'
+                    """,
+                    [session_id],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        await run_blocking(_sync)
     
     async def create_user(self, user_data: UserSignup) -> Optional[UserResponse]:
         """Create a new user in the database."""
@@ -823,3 +1281,48 @@ class Oracle26aiStorageBackend(StorageBackend):
                 conn.close()
         
         await run_blocking(_sync)
+
+    async def load_login_logs(
+        self,
+        employee_id: Optional[str] = None,
+        *,
+        limit: int = 50,
+    ) -> list[LoginLogEntry]:
+        def _sync():
+            conn = _get_sync_connection(self.settings)
+            try:
+                cursor = conn.cursor()
+                if employee_id is not None:
+                    cursor.execute(
+                        """
+                        SELECT employee_id, status, login_time, ip_address
+                        FROM login_logs
+                        WHERE employee_id = :1
+                        ORDER BY login_time DESC
+                        """,
+                        [employee_id],
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        SELECT employee_id, status, login_time, ip_address
+                        FROM login_logs
+                        ORDER BY login_time DESC
+                        """
+                    )
+                rows = cursor.fetchall()
+                logs = []
+                for emp_id, status, login_time, ip_address in rows[: max(limit, 0)]:
+                    ts = login_time.replace(tzinfo=timezone.utc) if login_time and login_time.tzinfo is None else login_time
+                    logs.append(
+                        LoginLogEntry(
+                            employee_id=emp_id,
+                            status=status,
+                            login_time=ts or datetime.now(timezone.utc),
+                            ip_address=ip_address,
+                        )
+                    )
+                return logs
+            finally:
+                conn.close()
+        return await run_blocking(_sync)

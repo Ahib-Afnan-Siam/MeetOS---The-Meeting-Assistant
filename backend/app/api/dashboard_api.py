@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query, Depends
+from fastapi import FastAPI, HTTPException, Query, Depends, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
@@ -34,8 +35,7 @@ from pydantic import BaseModel, model_validator
 from app.infrastructure.config import get_settings
 from app.core.manager.meeting_manager import MeetingManager
 from app.core.scheduler.meeting_scheduler import MeetingScheduler
-from app.core.sessions.event_log import SessionEventLog
-from app.infrastructure.utils.helpers import new_session_id, read_json, run_blocking, write_json
+from app.infrastructure.utils.helpers import new_session_id
 from app.infrastructure.utils.language import LANGUAGE_NAMES, resolve_report_language
 from app.infrastructure.utils.logger import get_logger
 from app.infrastructure.utils.models import (
@@ -48,7 +48,7 @@ from app.infrastructure.utils.models import (
     TranscriptSegment,
 )
 from app.api.events import event_bus
-from app.auth.auth_router import router as auth_router, get_current_user
+from app.auth.auth_router import router as auth_router, get_current_user, get_current_sse_user
 
 log = get_logger(__name__)
 
@@ -172,16 +172,93 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
+    @dataclass(frozen=True)
+    class SessionAccessContext:
+        session_id: str
+        kind: Literal["scheduled", "live", "stored"]
+        scheduled_meeting: Optional[ScheduledMeeting] = None
+        live_snapshot: Optional[dict] = None
+
     def _get_scheduled_meeting(session_id: str, user_id: Optional[int] = None) -> Optional[ScheduledMeeting]:
         """Get a scheduled meeting if it exists and belongs to the user."""
         for m in scheduler.upcoming:
             if m.id == session_id and (user_id is None or m.user_id == user_id):
                 return m
         return None
+
+    def _list_live_snapshots(user_id: Optional[int] = None) -> list[dict]:
+        """Return current live-session snapshots, optionally filtered by owner."""
+        snapshots = manager.live_snapshots()
+        if user_id is None:
+            return snapshots
+        return [snap for snap in snapshots if snap.get("user_id") == user_id]
+
+    def _get_live_snapshot(session_id: str, user_id: Optional[int] = None) -> Optional[dict]:
+        """Return a live snapshot for a session, optionally filtered by owner."""
+        for snap in _list_live_snapshots(user_id=user_id):
+            if snap["session_id"] == session_id:
+                return snap
+        return None
+
+    async def _resolve_session_access(session_id: str, user_id: Optional[int]) -> SessionAccessContext:
+        """Resolve a meeting to its scheduled/live/stored access context."""
+        scheduled = _get_scheduled_meeting(session_id, user_id)
+        if scheduled is not None:
+            return SessionAccessContext(
+                session_id=session_id,
+                kind="scheduled",
+                scheduled_meeting=scheduled,
+            )
+
+        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
+        if session_id in user_session_ids:
+            return SessionAccessContext(session_id=session_id, kind="stored")
+
+        live_snapshot = _get_live_snapshot(session_id, user_id=user_id)
+        if live_snapshot is not None:
+            return SessionAccessContext(
+                session_id=session_id,
+                kind="live",
+                live_snapshot=live_snapshot,
+            )
+
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    async def _require_session_access(
+        session_id: str,
+        user_id: Optional[int],
+        *,
+        allow_scheduled: bool = True,
+        allow_live: bool = True,
+        allow_stored: bool = True,
+        scheduled_detail: str = "Meeting not found",
+        live_detail: str = "Meeting not found",
+        stored_detail: str = "Meeting not found",
+    ) -> SessionAccessContext:
+        """Resolve access and enforce which session states are allowed."""
+        ctx = await _resolve_session_access(session_id, user_id)
+        if ctx.kind == "scheduled" and not allow_scheduled:
+            raise HTTPException(status_code=404, detail=scheduled_detail)
+        if ctx.kind == "live" and not allow_live:
+            raise HTTPException(status_code=404, detail=live_detail)
+        if ctx.kind == "stored" and not allow_stored:
+            raise HTTPException(status_code=404, detail=stored_detail)
+        return ctx
+
+    def _public_live_snapshot(snapshot: dict) -> dict:
+        """Drop internal-only fields before returning live snapshots to clients."""
+        return {k: v for k, v in snapshot.items() if k != "user_id"}
     
       # ── Attendance Excel report ──────────────────────────────
     from app.api.attendance_api import register_attendance_routes
-    register_attendance_routes(app, manager, settings, get_current_user, _get_scheduled_meeting)
+    register_attendance_routes(
+        app,
+        manager,
+        settings,
+        get_current_user,
+        _get_scheduled_meeting,
+        _require_session_access,
+    )
 
     async def _load_all_metadata(user_id: Optional[int] = None) -> list[MeetingMetadata]:
         session_ids = await manager.storage.list_sessions(user_id=user_id)
@@ -246,11 +323,23 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
         return {"languages": _LANGUAGE_OPTIONS, "default": "auto"}
 
     @app.get("/sessions/live")
-    async def live_sessions(_=Depends(get_current_user)) -> dict:
-        return {"sessions": manager.live_snapshots()}
+    async def live_sessions(current_user=Depends(get_current_user)) -> dict:
+        user_id = current_user.get("user_id")
+        sessions = [_public_live_snapshot(s) for s in _list_live_snapshots(user_id=user_id)]
+        return {"sessions": sessions}
 
     @app.post("/sessions/{session_id}/stop")
-    async def stop_session(session_id: str, _=Depends(get_current_user)) -> dict:
+    async def stop_session(session_id: str, current_user=Depends(get_current_user)) -> dict:
+        user_id = current_user.get("user_id")
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            allow_live=True,
+            allow_stored=False,
+            scheduled_detail="Session not running",
+            stored_detail="Session not running",
+        )
         ok = await manager.stop_session(session_id)
         if not ok:
             raise HTTPException(status_code=404, detail="Session not running")
@@ -333,41 +422,37 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
         This lets the detail page (and its live-captions tab) open mid-meeting.
         """
         user_id = current_user.get("user_id")
-        # Check if session belongs to current user in storage
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                # Check if it's a scheduled meeting
-                scheduled = _get_scheduled_meeting(session_id, user_id)
-                if scheduled is not None:
-                    return {
-                        "metadata": {
-                            "session_id": session_id,
-                            "title": scheduled.title,
-                            "meet_url": scheduled.meet_url,
-                            "language": scheduled.spoken_language,
-                            "scheduled_start": scheduled.start_time,
-                            "actual_start": None,
-                            "actual_end": None,
-                            "duration_seconds": scheduled.duration_minutes * 60.0,
-                            "unique_participants": [],
-                            "peak_participant_count": 0,
-                            "state": "scheduled",
-                            "error": None,
-                        },
-                        "summary": None,
-                        "live": False,
-                        "scheduled": True,
-                        "file_urls": {}
-                    }
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        access = await _require_session_access(session_id, user_id)
+        if access.kind == "scheduled":
+            scheduled = access.scheduled_meeting
+            assert scheduled is not None
+            return {
+                "metadata": {
+                    "session_id": session_id,
+                    "title": scheduled.title,
+                    "meet_url": scheduled.meet_url,
+                    "language": scheduled.spoken_language,
+                    "scheduled_start": scheduled.start_time,
+                    "actual_start": None,
+                    "actual_end": None,
+                    "duration_seconds": scheduled.duration_minutes * 60.0,
+                    "unique_participants": [],
+                    "peak_participant_count": 0,
+                    "state": "scheduled",
+                    "error": None,
+                },
+                "summary": None,
+                "live": False,
+                "scheduled": True,
+                "file_urls": {}
+            }
         meta = await manager.storage.load_metadata(session_id)
         if meta is None:
-            live = manager.get_session(session_id)
-            if live is not None:
-                snap = live.snapshot()
+            if access.kind == "live":
+                live = manager.get_session(session_id)
+                if live is None:
+                    raise HTTPException(status_code=404, detail="Meeting not found")
+                snap = access.live_snapshot or live.snapshot()
                 return {
                     "metadata": {
                         "session_id": session_id,
@@ -385,29 +470,6 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
                     },
                     "summary": None,
                     "live": True,
-                    "file_urls": {}
-                }
-            # If not live, check again for scheduled
-            scheduled = _get_scheduled_meeting(session_id, user_id)
-            if scheduled is not None:
-                return {
-                    "metadata": {
-                        "session_id": session_id,
-                        "title": scheduled.title,
-                        "meet_url": scheduled.meet_url,
-                        "language": scheduled.spoken_language,
-                        "scheduled_start": scheduled.start_time,
-                        "actual_start": None,
-                        "actual_end": None,
-                        "duration_seconds": scheduled.duration_minutes * 60.0,
-                        "unique_participants": [],
-                        "peak_participant_count": 0,
-                        "state": "scheduled",
-                        "error": None,
-                    },
-                    "summary": None,
-                    "live": False,
-                    "scheduled": True,
                     "file_urls": {}
                 }
             raise HTTPException(status_code=404, detail="Meeting not found")
@@ -431,17 +493,12 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
     async def get_audio(session_id: str, current_user=Depends(get_current_user)):
         """Download the meeting audio file."""
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Audio not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Audio not available for scheduled meeting",
+        )
         
         if hasattr(manager.storage, "get_file_download_url"):
             download_url = await manager.storage.get_file_download_url(session_id, file_type="audio")
@@ -462,55 +519,42 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
 
     @app.get("/meetings/{session_id}/report-md")
     async def get_report_markdown(session_id: str, current_user=Depends(get_current_user)):
-        """Download the meeting report in markdown format."""
+        """Generate the meeting report markdown from stored DB data."""
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Report not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
-        
-        if hasattr(manager.storage, "get_file_download_url"):
-            download_url = await manager.storage.get_file_download_url(session_id, file_type="report_md")
-            if download_url:
-                from fastapi.responses import RedirectResponse
-                return RedirectResponse(download_url)
-        
-        # Fall back to local file
-        md_path = settings.session_dir(session_id) / "report.md"
-        if not md_path.exists():
-            raise HTTPException(status_code=404, detail="Markdown report not found")
-        
-        return FileResponse(
-            path=str(md_path),
-            media_type="text/markdown",
-            filename=f"meeting-report-{session_id}.md"
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Report not available for scheduled meeting",
+        )
+
+        meta = await manager.storage.load_metadata(session_id)
+        summary = await manager.storage.load_summary(session_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail="Meeting not found")
+        if summary is None:
+            raise HTTPException(status_code=404, detail="Meeting summary not found")
+
+        from app.services.summary.report_builder import build_report
+
+        report_md = build_report(meta, summary)
+        return Response(
+            content=report_md,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="meeting-report-{session_id}.md"'
+            },
         )
 
     @app.delete("/meetings/{session_id}")
     async def delete_meeting(session_id: str, current_user=Depends(get_current_user)) -> dict:
         """Delete all data for a meeting session, or cancel a scheduled meeting."""
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
+        access = await _require_session_access(session_id, user_id)
+        if access.kind == "scheduled":
             scheduler.cancel_meeting(session_id)
             return {"session_id": session_id, "deleted": True, "cancelled": True}
-        
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
-        
+
         # First check if meeting exists
         meta = await manager.storage.load_metadata(session_id)
         if not meta:
@@ -524,9 +568,10 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
     @app.get("/meetings/{session_id}/metadata")
     async def get_metadata(session_id: str, current_user=Depends(get_current_user)) -> dict:
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
+        access = await _require_session_access(session_id, user_id)
+        if access.kind == "scheduled":
+            scheduled = access.scheduled_meeting
+            assert scheduled is not None
             return {
                 "session_id": session_id,
                 "title": scheduled.title,
@@ -541,21 +586,14 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
                 "state": "scheduled",
                 "error": None,
             }
-        
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
-        
+
         data = await manager.storage.load_metadata(session_id)
         if data is None:
-            # If live, check live session
-            live = manager.get_session(session_id)
-            if live is not None:
-                snap = live.snapshot()
+            if access.kind == "live":
+                live = manager.get_session(session_id)
+                if live is None:
+                    raise HTTPException(status_code=404, detail="Metadata not found")
+                snap = access.live_snapshot or live.snapshot()
                 return {
                     "session_id": session_id,
                     "title": snap["title"],
@@ -576,18 +614,12 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
     @app.get("/meetings/{session_id}/transcript")
     async def get_transcript(session_id: str, current_user=Depends(get_current_user)) -> dict:
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Transcript not available for scheduled meeting")
-        
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Transcript not available for scheduled meeting",
+        )
         
         data = await manager.storage.load_transcript(session_id)
         if data is None:
@@ -603,45 +635,78 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
         to keep polling; the Whisper transcript replaces these afterwards.
         """
         user_id = current_user.get("user_id")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                # Check if it's a scheduled meeting
-                scheduled = _get_scheduled_meeting(session_id, user_id)
-                if scheduled is not None:
-                    return {"captions": [], "live": False, "scheduled": True}
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        access = await _require_session_access(session_id, user_id)
+        if access.kind == "scheduled":
+            return {"captions": [], "live": False, "scheduled": True}
 
-        live = manager.get_session(session_id)
+        live = manager.get_session(session_id) if access.kind == "live" else None
         if live is not None:
             caps = live.caption_entries()
             return {"captions": [c.model_dump() for c in caps], "live": True}
         saved = await manager.storage.load_captions(session_id)
         return {"captions": [c.model_dump() for c in saved], "live": False}
 
+    @app.get("/meetings/{session_id}/participants")
+    async def get_participants(session_id: str, current_user=Depends(get_current_user)) -> dict:
+        """Return the persisted participant roster for one meeting."""
+        user_id = current_user.get("user_id")
+        access = await _require_session_access(session_id, user_id)
+        if access.kind == "scheduled":
+            return {"items": [], "total": 0, "live": False, "scheduled": True}
+
+        if access.kind == "live":
+            live_snapshot = access.live_snapshot or {}
+            participants = [
+                {
+                    "name": name,
+                    "first_seen": None,
+                    "last_seen": None,
+                    "source": "live_session",
+                }
+                for name in live_snapshot.get("participants", [])
+            ]
+            return {
+                "items": participants,
+                "total": len(participants),
+                "live": True,
+            }
+
+        participants = await manager.storage.load_participants(session_id)
+        return {
+            "items": [item.model_dump(mode="json") for item in participants],
+            "total": len(participants),
+            "live": False,
+        }
+
+    @app.get("/meetings/{session_id}/embeddings")
+    async def get_embeddings(session_id: str, current_user=Depends(get_current_user)) -> dict:
+        """Return persisted embedding chunks for a completed meeting."""
+        user_id = current_user.get("user_id")
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Embeddings not available for scheduled meeting",
+        )
+
+        chunks = await manager.storage.load_embeddings(session_id)
+        return {"items": [item.model_dump(mode="json") for item in chunks], "total": len(chunks)}
+
     @app.get("/meetings/{session_id}/insights")
     async def get_insights(session_id: str, current_user=Depends(get_current_user)) -> dict:
         """Get pre-generated MeetingInsights for a meeting."""
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Insights not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        access = await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Insights not available for scheduled meeting",
+        )
         
         data = await manager.storage.load_insights(session_id)
         if data is None:
             # If no pre-generated insights, generate them on the fly
-            live = manager.get_session(session_id)
+            live = manager.get_session(session_id) if access.kind == "live" else None
             if live is not None:
                 caps = live.caption_entries()
             else:
@@ -659,20 +724,15 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
         from collections import defaultdict
 
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Caption insights not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        access = await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Caption insights not available for scheduled meeting",
+        )
 
         # Get captions
-        live = manager.get_session(session_id)
+        live = manager.get_session(session_id) if access.kind == "live" else None
         if live is not None:
             caps = live.caption_entries()
         else:
@@ -746,17 +806,12 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
     @app.get("/meetings/{session_id}/summary")
     async def get_summary(session_id: str, current_user=Depends(get_current_user)) -> dict:
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Summary not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Summary not available for scheduled meeting",
+        )
         
         data = await manager.storage.load_summary(session_id)
         if data is None:
@@ -773,19 +828,14 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
         final transcript-based summary.json.
         """
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Quick summary not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        access = await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Quick summary not available for scheduled meeting",
+        )
         
-        live = manager.get_session(session_id)
+        live = manager.get_session(session_id) if access.kind == "live" else None
         if live is not None:
             caps = live.caption_entries()
             requested_lang = live.meeting.report_language
@@ -825,11 +875,7 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
         summary = await SummaryService(
             session_id, language=report_language
         ).summarize(transcript)
-        await run_blocking(
-            write_json,
-            settings.session_dir(session_id) / "quick_summary.json",
-            summary,
-        )
+        await manager.storage.save_quick_summary(session_id, summary)
         # If the final summary is missing or just a degenerate placeholder
         # ("No usable speech..."), promote this fresh caption-based summary
         # to summary.json so the Summary tab shows it too.
@@ -858,69 +904,45 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
     async def get_quick_summary(session_id: str, current_user=Depends(get_current_user)) -> dict:
         """Return the previously generated caption-based quick summary, if any."""
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Quick summary not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Quick summary not available for scheduled meeting",
+        )
         
-        path = settings.session_dir(session_id) / "quick_summary.json"
-        if not path.exists():
+        summary = await manager.storage.load_quick_summary(session_id)
+        if summary is None:
             raise HTTPException(status_code=404, detail="No quick summary yet")
-        return MeetingSummary(**read_json(path)).model_dump()
+        return summary.model_dump()
 
     @app.get("/meetings/{session_id}/report.pdf")
     async def get_report_pdf(session_id: str, current_user=Depends(get_current_user)):
-        """Download the management PDF report; built on demand if missing."""
+        """Generate the management PDF report from stored DB data on demand."""
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Report not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
-        
-        # First try to get a pre-signed URL from object storage
-        if hasattr(manager.storage, "get_file_download_url"):
-            download_url = await manager.storage.get_file_download_url(session_id, file_type="report_pdf")
-            if download_url:
-                from fastapi.responses import RedirectResponse
-                return RedirectResponse(download_url)
-        
-        # Fall back to local file if object storage URL not available
-        pdf_path = settings.session_dir(session_id) / "report.pdf"
-        if not pdf_path.exists():
-            meta = await manager.storage.load_metadata(session_id)
-            summary = await manager.storage.load_summary(session_id)
-            if meta is None or summary is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Report not ready (metadata or summary missing)",
-                )
-            from app.services.report.report_service import ReportService
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Report not available for scheduled meeting",
+        )
 
-            await ReportService().build(meta, summary, pdf_path)
-            
-            # If we just built it and storage supports save_file, save it to object storage
-            if hasattr(manager.storage, "save_file"):
-                await manager.storage.save_file(session_id, pdf_path, "report_pdf")
-                
-        safe_title = "meeting-report"
-        return FileResponse(
-            path=str(pdf_path),
+        meta = await manager.storage.load_metadata(session_id)
+        summary = await manager.storage.load_summary(session_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail="Meeting not found")
+        if summary is None:
+            raise HTTPException(status_code=404, detail="Meeting summary not found")
+
+        from app.services.report.report_service import ReportService
+
+        pdf_bytes = await ReportService().build_bytes(meta, summary)
+        return Response(
+            content=pdf_bytes,
             media_type="application/pdf",
-            filename=f"{safe_title}-{session_id}.pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="meeting-report-{session_id}.pdf"'
+            },
         )
 
     # ------------------------------------------------------------------ #
@@ -935,25 +957,19 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
         the process restarts.
         """
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Event log not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Event log not available for scheduled meeting",
+        )
         
-        event_log = SessionEventLog(settings.session_dir(session_id))
-        if not event_log.path.exists():
+        events = await manager.storage.load_events(session_id)
+        if not events:
             raise HTTPException(status_code=404, detail="No event log for this session")
-        events = event_log.read_all()
         return {
             "session_id": session_id,
-            "events": [e.model_dump(mode="json") for e in events],
+            "events": events,
             "count": len(events),
         }
 
@@ -1014,20 +1030,15 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
             await event_bus.unsubscribe(sub_id)
 
     @app.get("/sessions/{session_id}/events")
-    async def session_events(session_id: str, current_user=Depends(get_current_user)):
+    async def session_events(session_id: str, current_user=Depends(get_current_sse_user)):
         """SSE stream for a single session's real-time events."""
         user_id = current_user.get("user_id")
-        # Check if it's a scheduled meeting first
-        scheduled = _get_scheduled_meeting(session_id, user_id)
-        if scheduled is not None:
-            raise HTTPException(status_code=404, detail="Event stream not available for scheduled meeting")
-        # Check if session belongs to current user
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            # Check if it's a live session started by the user
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        await _require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Event stream not available for scheduled meeting",
+        )
         
         return StreamingResponse(
             _session_event_stream(session_id),
@@ -1035,13 +1046,13 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    async def _all_sessions_event_stream():
+    async def _all_sessions_event_stream(user_id: Optional[int]):
         """Yield SSE events for all live sessions."""
         sub_id, queue = await event_bus.subscribe("__all__")
         try:
             while True:
                 # Check all live sessions for state changes
-                for snap in manager.live_snapshots():
+                for snap in _list_live_snapshots(user_id=user_id):
                     sid = snap["session_id"]
                     prev = _last_states.get(sid)
                     cur = snap["state"]
@@ -1052,17 +1063,19 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
 
                 try:
                     msg = await asyncio.wait_for(queue.get(), timeout=2.0)
-                    yield f"data: {json.dumps(msg)}\n\n"
+                    if _get_live_snapshot(msg.get("session_id", ""), user_id=user_id) is not None:
+                        yield f"data: {json.dumps(msg)}\n\n"
                 except asyncio.TimeoutError:
                     yield f": keepalive\n\n"
         finally:
             await event_bus.unsubscribe(sub_id)
 
     @app.get("/sessions/events")
-    async def all_sessions_events(_=Depends(get_current_user)):
+    async def all_sessions_events(current_user=Depends(get_current_sse_user)):
         """SSE stream for all live session events."""
+        user_id = current_user.get("user_id")
         return StreamingResponse(
-            _all_sessions_event_stream(),
+            _all_sessions_event_stream(user_id),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -1435,11 +1448,10 @@ def create_app(manager: MeetingManager, scheduler: MeetingScheduler) -> FastAPI:
         for m in metas:
             summary = await manager.storage.load_summary(m.session_id)
             transcript = await manager.storage.load_transcript(m.session_id)
-            pdf_path = settings.session_dir(m.session_id) / "report.pdf"
-            has_report = pdf_path.exists()
 
             has_summary = summary is not None
             has_transcript = transcript is not None
+            has_report = has_summary
 
             if not (has_summary or has_transcript or has_report):
                 continue

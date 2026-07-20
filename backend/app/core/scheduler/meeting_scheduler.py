@@ -13,9 +13,7 @@ can trigger an immediate (ad-hoc) meeting through the manager directly.
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
 from app.core.manager.meeting_manager import MeetingManager
@@ -40,41 +38,28 @@ class MeetingScheduler:
         self._queue: dict[str, ScheduledMeeting] = {}
         self._fired: set[str] = set()
         self._task: Optional[asyncio.Task] = None
+        self._storage_tasks: set[asyncio.Task] = set()
         self._stop = asyncio.Event()
-        try:
-            from app.infrastructure.config import get_settings
-
-            self._state_path: Path = (
-                get_settings().storage_root / "scheduled_meetings.json"
-            )
-        except Exception:
-            self._state_path = Path("data/meetings/scheduled_meetings.json")
-        self._load_from_disk()
+        self._restored = False
 
     # ------------------------------------------------------------------ #
     # Persistence
     # ------------------------------------------------------------------ #
-    def _load_from_disk(self) -> None:
-        """Restore the queue saved by a previous process, if any.
-
-        Meetings whose start time is already in the past are marked as fired
-        so a restart does not retroactively launch stale meetings.
-        """
+    async def _restore_from_storage(self) -> None:
+        """Restore persisted upcoming meetings into the in-memory queue."""
+        if self._restored:
+            return
+        self._restored = True
         try:
-            if not self._state_path.exists():
-                return
-            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            stored = await self.manager.storage.load_scheduled_meetings()
         except Exception as exc:
-            log.warning("Could not read scheduled meetings file: %s", exc)
+            log.warning("Could not restore scheduled meetings: %s", exc)
             return
 
         now = datetime.now(timezone.utc)
         restored = 0
-        for item in raw.get("meetings", []):
-            try:
-                meeting = ScheduledMeeting(**item)
-            except Exception as exc:
-                log.warning("Skipping malformed scheduled meeting: %s", exc)
+        for meeting in stored:
+            if meeting.id in self._queue:
                 continue
             start = meeting.start_time
             if start.tzinfo is None:
@@ -85,33 +70,24 @@ class MeetingScheduler:
                 self._fired.add(meeting.id)
             else:
                 restored += 1
-        for fired_id in raw.get("fired", []):
-            self._fired.add(fired_id)
         if restored:
-            log.info("Restored %d upcoming scheduled meeting(s) from disk", restored)
+            log.info("Restored %d upcoming scheduled meeting(s) from storage", restored)
 
-    def _save_to_disk(self) -> None:
-        """Write the current queue to disk (best-effort, never raises)."""
+    def _track_storage_task(self, coro, name: str) -> None:
         try:
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "meetings": [
-                    json.loads(m.model_dump_json()) for m in self._queue.values()
-                ],
-                "fired": sorted(self._fired),
-            }
-            tmp = self._state_path.with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            tmp.replace(self._state_path)
-        except Exception as exc:
-            log.warning("Could not persist scheduled meetings: %s", exc)
+            task = asyncio.create_task(coro, name=name)
+        except RuntimeError:
+            return
+        self._storage_tasks.add(task)
+        task.add_done_callback(self._storage_tasks.discard)
 
     def add_meeting(self, meeting: ScheduledMeeting) -> None:
         """Register an upcoming meeting."""
         self._queue[meeting.id] = meeting
-        self._save_to_disk()
+        self._track_storage_task(
+            self.manager.storage.save_scheduled_meeting(meeting),
+            f"scheduler-save-{meeting.id}",
+        )
         log.info(
             "Scheduled meeting %s (%s) at %s",
             meeting.id, meeting.title, meeting.start_time.isoformat(),
@@ -124,7 +100,10 @@ class MeetingScheduler:
     def cancel_meeting(self, meeting_id: str) -> bool:
         removed = self._queue.pop(meeting_id, None) is not None
         if removed:
-            self._save_to_disk()
+            self._track_storage_task(
+                self.manager.storage.delete_scheduled_meeting(meeting_id),
+                f"scheduler-delete-{meeting_id}",
+            )
         return removed
 
     @property
@@ -139,9 +118,12 @@ class MeetingScheduler:
         self._stop.set()
         if self._task:
             await asyncio.gather(self._task, return_exceptions=True)
+        if self._storage_tasks:
+            await asyncio.gather(*list(self._storage_tasks), return_exceptions=True)
         log.info("Scheduler stopped")
 
     async def _run(self) -> None:
+        await self._restore_from_storage()
         while not self._stop.is_set():
             try:
                 await self._fire_due_meetings()
@@ -162,6 +144,5 @@ class MeetingScheduler:
                 start = start.replace(tzinfo=timezone.utc)
             if start <= now:
                 self._fired.add(meeting.id)
-                self._save_to_disk()
                 log.info("Firing scheduled meeting %s", meeting.id)
                 await self.manager.start_session(meeting, user_id=meeting.user_id)

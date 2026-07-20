@@ -484,7 +484,12 @@ class ParticipantTracker:
 
     @property
     def dom_present_count(self) -> int:
-        """People the DOM roster currently shows (includes the bot itself)."""
+        """Other participants currently shown in the Meet People roster.
+
+        The bot's own "You" row is intentionally filtered out by
+        `clean_name()`, so a value of 0 is the trustworthy "only the bot
+        remains" case after a successful roster read.
+        """
         return len(self._current)
 
     @property

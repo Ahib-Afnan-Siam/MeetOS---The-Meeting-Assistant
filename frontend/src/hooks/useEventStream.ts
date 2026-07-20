@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import type { SSEEvent } from '@/types';
+import { api } from '@/lib/api';
 
 interface UseEventStreamResult {
   connected: boolean;
@@ -16,24 +17,40 @@ export function useEventStream(
   useEffect(() => {
     if (!url) return;
 
-    const source = new EventSource(url);
+    let cancelled = false;
+    let source: EventSource | null = null;
 
-    source.onopen = () => setConnected(true);
-
-    source.onmessage = (e: MessageEvent) => {
+    const connect = async () => {
       try {
-        cbRef.current?.(JSON.parse(e.data));
+        const { token } = await api.eventToken();
+        if (cancelled) return;
+
+        const separator = url.includes('?') ? '&' : '?';
+        source = new EventSource(`${url}${separator}event_token=${encodeURIComponent(token)}`);
+
+        source.onopen = () => setConnected(true);
+
+        source.onmessage = (e: MessageEvent) => {
+          try {
+            cbRef.current?.(JSON.parse(e.data));
+          } catch {
+            // Ignore malformed frames
+          }
+        };
+
+        source.onerror = () => {
+          setConnected(false);
+        };
       } catch {
-        // Ignore malformed frames
+        setConnected(false);
       }
     };
 
-    source.onerror = () => {
-      setConnected(false);
-    };
+    connect();
 
     return () => {
-      source.close();
+      cancelled = true;
+      source?.close();
       setConnected(false);
     };
   }, [url]);

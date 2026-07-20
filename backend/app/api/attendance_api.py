@@ -9,17 +9,18 @@ Wire-up (one line inside create_app() in dashboard_api.py, anywhere after
 the helpers are defined):
 
     from app.api.attendance_api import register_attendance_routes
-    register_attendance_routes(app, manager, settings, get_current_user, _get_scheduled_meeting)
+    register_attendance_routes(
+        app, manager, settings, get_current_user, _get_scheduled_meeting, _require_session_access
+    )
 """
 
 from __future__ import annotations
 
-import json
 from datetime import timezone
 from typing import Callable, Optional
 
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 
 from app.infrastructure.utils.models import ParticipantEvent
 from app.services.summary.report_builder import build_attendance_rows
@@ -123,34 +124,30 @@ def register_attendance_routes(
     settings,
     get_current_user: Callable,
     get_scheduled_meeting: Callable[[str, Optional[int]], object],
+    require_session_access: Callable,
 ) -> None:
     @app.get("/meetings/{session_id}/attendance.xlsx")
     async def get_attendance_xlsx(session_id: str, current_user=Depends(get_current_user)):
         """Download the attendance Excel report; built on demand."""
         user_id = current_user.get("user_id")
-        if get_scheduled_meeting(session_id, user_id) is not None:
-            raise HTTPException(
-                status_code=404, detail="Attendance not available for scheduled meeting"
-            )
-        user_session_ids = await manager.storage.list_sessions(user_id=user_id)
-        if session_id not in user_session_ids:
-            live_session_ids = [s["session_id"] for s in manager.live_snapshots()]
-            if session_id not in live_session_ids:
-                raise HTTPException(status_code=404, detail="Meeting not found")
+        await require_session_access(
+            session_id,
+            user_id,
+            allow_scheduled=False,
+            scheduled_detail="Attendance not available for scheduled meeting",
+        )
 
         session_dir = settings.session_dir(session_id)
 
-        # Load the join/leave timeline. Primary source: the timeline file
-        # written by the tracker. Fallback: metadata's unique_participants
-        # (names only, no times) so the report still works for old meetings.
-        events: list[ParticipantEvent] = []
-        timeline_path = session_dir / "participant_timeline.json"
-        if timeline_path.exists():
-            try:
-                raw = json.loads(timeline_path.read_text(encoding="utf-8"))
-                events = [ParticipantEvent(**e) for e in raw if isinstance(e, dict)]
-            except Exception:
-                events = []
+        if hasattr(manager.storage, "get_file_download_url"):
+            download_url = await manager.storage.get_file_download_url(
+                session_id, file_type="attendance_xlsx"
+            )
+            if download_url:
+                return RedirectResponse(download_url)
+
+        # Load the join/leave timeline from the active storage backend.
+        events = await manager.storage.load_participant_events(session_id)
 
         meta = await manager.storage.load_metadata(session_id)
         if meta is None:
@@ -175,6 +172,11 @@ def register_attendance_routes(
         if hasattr(manager.storage, "save_file"):
             try:
                 await manager.storage.save_file(session_id, xlsx_path, "attendance_xlsx")
+                download_url = await manager.storage.get_file_download_url(
+                    session_id, file_type="attendance_xlsx"
+                )
+                if download_url:
+                    return RedirectResponse(download_url)
             except Exception:
                 pass
 

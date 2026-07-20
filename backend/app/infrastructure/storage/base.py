@@ -12,14 +12,19 @@ This is the single most important seam for the Oracle 26ai + Redis migration.
 from __future__ import annotations
 
 import abc
+from datetime import datetime
 from typing import Optional
 
 from app.infrastructure.utils.models import (
     CaptionEntry,
+    LoginLogEntry,
+    MeetingEmbeddingChunk,
     MeetingMetadata,
+    MeetingParticipant,
     MeetingSummary,
     MeetingInsights,
     ParticipantEvent,
+    ScheduledMeeting,
     Transcript,
 )
 from app.auth.models import UserSignup, UserResponse
@@ -46,6 +51,9 @@ class StorageBackend(abc.ABC):
     async def save_summary(self, session_id: str, summary: MeetingSummary) -> None: ...
 
     @abc.abstractmethod
+    async def save_quick_summary(self, session_id: str, summary: MeetingSummary) -> None: ...
+
+    @abc.abstractmethod
     async def save_insights(self, session_id: str, insights: MeetingInsights) -> None: ...
 
     @abc.abstractmethod
@@ -64,11 +72,51 @@ class StorageBackend(abc.ABC):
     async def load_summary(self, session_id: str) -> Optional[MeetingSummary]: ...
 
     @abc.abstractmethod
+    async def load_quick_summary(self, session_id: str) -> Optional[MeetingSummary]: ...
+
+    @abc.abstractmethod
     async def load_captions(self, session_id: str) -> list[CaptionEntry]: ...
+
+    @abc.abstractmethod
+    async def load_participant_events(self, session_id: str) -> list[ParticipantEvent]: ...
+
+    @abc.abstractmethod
+    async def load_participants(self, session_id: str) -> list[MeetingParticipant]: ...
+
+    @abc.abstractmethod
+    async def load_embeddings(self, session_id: str) -> list[MeetingEmbeddingChunk]: ...
 
     @abc.abstractmethod
     async def load_events(self, session_id: str) -> list[dict]:
         """Load the persistent session event log (events.jsonl)."""
+        ...
+
+    @abc.abstractmethod
+    async def save_session_event(
+        self,
+        session_id: str,
+        event_type: str,
+        payload: dict,
+        *,
+        stage: Optional[str] = None,
+        event_time: Optional[datetime] = None,
+    ) -> None:
+        """Persist one session lifecycle event."""
+        ...
+
+    @abc.abstractmethod
+    async def save_scheduled_meeting(self, meeting: ScheduledMeeting) -> None:
+        """Persist one upcoming scheduled meeting."""
+        ...
+
+    @abc.abstractmethod
+    async def load_scheduled_meetings(self) -> list[ScheduledMeeting]:
+        """Load all persisted upcoming scheduled meetings."""
+        ...
+
+    @abc.abstractmethod
+    async def delete_scheduled_meeting(self, session_id: str) -> None:
+        """Remove one persisted scheduled meeting."""
         ...
         
     @abc.abstractmethod
@@ -94,6 +142,16 @@ class StorageBackend(abc.ABC):
     @abc.abstractmethod
     async def log_login_attempt(self, employee_id: str, success: bool, ip_address: Optional[str] = None) -> None:
         """Log a login attempt."""
+        ...
+
+    @abc.abstractmethod
+    async def load_login_logs(
+        self,
+        employee_id: Optional[str] = None,
+        *,
+        limit: int = 50,
+    ) -> list[LoginLogEntry]:
+        """Load login attempts, optionally filtered by employee ID."""
         ...
 
 

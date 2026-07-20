@@ -108,6 +108,9 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  eventToken: () =>
+    request<{ token: string; token_type: 'event'; expires_in_seconds: number }>('/auth/event-token'),
+
   // ── SSE URLs (for EventSource, not fetch) ────────────────────
   eventsUrl: (sessionId: string): string =>
     `${BASE}/sessions/${sessionId}/events`,

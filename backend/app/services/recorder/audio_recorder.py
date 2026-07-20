@@ -100,9 +100,60 @@ class AudioRecorder:
                 )
         except Exception as exc:
             self.log.debug("Could not inspect audio device: %s", exc)
+        try:
+            selected = (
+                audio.get_device_info_by_index(device_index)
+                if device_index is not None
+                else audio.get_default_input_device_info()
+            )
+            max_in = int(selected.get("maxInputChannels") or 0)
+            if max_in <= 0:
+                self.log.warning(
+                    "Selected audio device has no input channels; falling back to default input device"
+                )
+                device_index = None
+                selected = audio.get_default_input_device_info()
+                max_in = int(selected.get("maxInputChannels") or 0)
+            if max_in > 0 and channels > max_in:
+                self.log.warning(
+                    "Reducing audio channels from %d to %d for selected input device",
+                    channels,
+                    max_in,
+                )
+                channels = max_in
+            try:
+                default_rate = int(float(selected.get("defaultSampleRate") or rate))
+            except Exception:
+                default_rate = rate
+            if default_rate and rate != default_rate:
+                self.log.warning(
+                    "Adjusting audio sample rate from %d to %d to match device default",
+                    rate,
+                    default_rate,
+                )
+                rate = default_rate
+        except Exception as exc:
+            self.log.error("Audio device preflight failed: %s", exc)
+            try:
+                audio.terminate()
+            except Exception:
+                pass
+            return
+
         stream = None
         frames: list[bytes] = []
         try:
+            try:
+                if not audio.is_format_supported(
+                    rate,
+                    input_device=device_index,
+                    input_channels=channels,
+                    input_format=pyaudio.paInt16,
+                ):
+                    self.log.error("Audio format not supported by input device")
+                    return
+            except Exception:
+                pass
             stream = audio.open(
                 format=pyaudio.paInt16,
                 channels=channels,

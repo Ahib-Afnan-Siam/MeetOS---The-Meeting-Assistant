@@ -4,7 +4,20 @@
 -- Temporarily stores embeddings as CLOB (JSON arrays) for later migration to VECTOR
 
 -- ===========================================
--- 1. meetings - Source of truth for every meeting
+-- 1. app_users - Application user accounts
+-- ===========================================
+CREATE TABLE app_users (
+    user_id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    full_name VARCHAR2(200) NOT NULL,
+    employee_id VARCHAR2(50) UNIQUE NOT NULL,
+    email VARCHAR2(200) UNIQUE NOT NULL,
+    department VARCHAR2(100),
+    designation VARCHAR2(100),
+    created_at TIMESTAMP DEFAULT SYSTIMESTAMP
+);
+
+-- ===========================================
+-- 2. meetings - Source of truth for every meeting
 -- ===========================================
 CREATE TABLE meetings (
     session_id           VARCHAR2(64) PRIMARY KEY,
@@ -13,7 +26,7 @@ CREATE TABLE meetings (
     status               VARCHAR2(30) NOT NULL,
     scheduled_at         TIMESTAMP,
     started_at           TIMESTAMP,
-    ended_at           TIMESTAMP,
+    ended_at             TIMESTAMP,
     duration_minutes     NUMBER,
     language_requested   VARCHAR2(20),
     language_detected    VARCHAR2(20),
@@ -43,7 +56,7 @@ CREATE TABLE meetings (
 );
 
 -- ===========================================
--- 2. session_events - Complete meeting lifecycle history
+-- 3. session_events - Complete meeting lifecycle history
 -- ===========================================
 CREATE TABLE session_events (
     event_id          NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -59,7 +72,7 @@ CREATE TABLE session_events (
 );
 
 -- ===========================================
--- 3. participants - Final participant roster
+-- 4. participants - Final participant roster
 -- ===========================================
 CREATE TABLE participants (
     participant_id      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -75,7 +88,7 @@ CREATE TABLE participants (
 );
 
 -- ===========================================
--- 4. participant_timeline - Join/leave history
+-- 5. participant_timeline - Join/leave history
 -- ===========================================
 CREATE TABLE participant_timeline (
     timeline_id         NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -90,7 +103,7 @@ CREATE TABLE participant_timeline (
 );
 
 -- ===========================================
--- 5. captions - Raw caption stream
+-- 6. captions - Raw caption stream
 -- ===========================================
 CREATE TABLE captions (
     caption_id          NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -105,7 +118,7 @@ CREATE TABLE captions (
 );
 
 -- ===========================================
--- 6. transcripts - One transcript per meeting
+-- 7. transcripts - One transcript per meeting
 -- ===========================================
 CREATE TABLE transcripts (
     session_id          VARCHAR2(64) PRIMARY KEY,
@@ -121,7 +134,7 @@ CREATE TABLE transcripts (
 );
 
 -- ===========================================
--- 7. ai_artifacts - Versioned AI outputs
+-- 8. ai_artifacts - Versioned AI outputs
 -- ===========================================
 CREATE TABLE ai_artifacts (
     artifact_id          NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -146,7 +159,7 @@ CREATE TABLE ai_artifacts (
 );
 
 -- ===========================================
--- 8. meeting_files - File metadata
+-- 9. meeting_files - File metadata
 -- ===========================================
 CREATE TABLE meeting_files (
     file_id             NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -165,7 +178,7 @@ CREATE TABLE meeting_files (
 );
 
 -- ===========================================
--- 9. meeting_embeddings - Chunk-level semantic search (VECTOR column temporarily CLOB)
+-- 10. meeting_embeddings - Chunk-level semantic search (VECTOR column temporarily CLOB)
 -- ===========================================
 CREATE TABLE meeting_embeddings (
     embedding_id        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -187,19 +200,6 @@ CREATE TABLE meeting_embeddings (
         ON DELETE CASCADE,
     CONSTRAINT uq_embedding_chunk
         UNIQUE(session_id, chunk_index, model_name)
-);
-
--- ===========================================
--- 10. app_users - Application user accounts
--- ===========================================
-CREATE TABLE app_users (
-    user_id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    full_name VARCHAR2(200) NOT NULL,
-    employee_id VARCHAR2(50) UNIQUE NOT NULL,
-    email VARCHAR2(200) UNIQUE NOT NULL,
-    department VARCHAR2(100),
-    designation VARCHAR2(100),
-    created_at TIMESTAMP DEFAULT SYSTIMESTAMP
 );
 
 -- ===========================================

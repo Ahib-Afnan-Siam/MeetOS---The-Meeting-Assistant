@@ -11,19 +11,41 @@ from app.auth.models import UserSignup, UserLogin, AuthResponse, UserResponse
 from app.auth.hris_client import validate_hris_login
 
 
-def create_access_token(user_id: int, employee_id: str, full_name: str) -> str:
-    """Create a JWT access token."""
-    settings = get_settings()
-    to_encode = {
+EVENT_TOKEN_EXPIRE_MINUTES = 10
+
+
+def _base_token_payload(user_id: int, employee_id: str, full_name: str) -> Dict[str, Any]:
+    """Return the shared identity payload used by access-like tokens."""
+    return {
         "sub": employee_id,
         "user_id": user_id,
         "employee_id": employee_id,
-        "full_name": full_name
+        "full_name": full_name,
     }
+
+
+def create_access_token(user_id: int, employee_id: str, full_name: str) -> str:
+    """Create a JWT access token."""
+    settings = get_settings()
+    to_encode = _base_token_payload(user_id, employee_id, full_name)
     expire = datetime.now(timezone.utc) + timedelta(minutes=settings.jwt_access_token_expire_minutes)
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
     return encoded_jwt
+
+
+def create_event_token(user_id: int, employee_id: str, full_name: str) -> str:
+    """Create a short-lived token for SSE connections."""
+    settings = get_settings()
+    issued_at = datetime.now(timezone.utc)
+    expire = issued_at + timedelta(minutes=EVENT_TOKEN_EXPIRE_MINUTES)
+    to_encode = _base_token_payload(user_id, employee_id, full_name)
+    to_encode.update({
+        "iat": issued_at,
+        "exp": expire,
+        "token_type": "event",
+    })
+    return jwt.encode(to_encode, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
 def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
@@ -34,6 +56,14 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
         return payload
     except JWTError:
         return None
+
+
+def decode_event_token(token: str) -> Optional[Dict[str, Any]]:
+    """Decode and validate an SSE event token."""
+    payload = decode_access_token(token)
+    if not payload or payload.get("token_type") != "event":
+        return None
+    return payload
 
 
 async def signup_user(user_data: UserSignup) -> AuthResponse:

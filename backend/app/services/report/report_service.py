@@ -21,6 +21,7 @@ renders correctly even without the project font.
 from __future__ import annotations
 
 import html as _html
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -72,6 +73,18 @@ class ReportService:
             self._build_with_reportlab(metadata, summary, output_path, participant_events)
         log.info("Report PDF written to %s", output_path)
         return output_path
+
+    async def build_bytes(
+        self,
+        metadata: MeetingMetadata,
+        summary: MeetingSummary,
+        participant_events: Optional[list] = None,
+    ) -> bytes:
+        """Build a PDF in a temporary location and return its bytes."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "report.pdf"
+            await self.build(metadata, summary, pdf_path, participant_events)
+            return pdf_path.read_bytes()
 
     # ------------------------------------------------------------------ #
     # HTML rendering

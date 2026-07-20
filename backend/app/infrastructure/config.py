@@ -78,6 +78,7 @@ class Settings(BaseSettings):
     spaces_secret_key: str = ""
     spaces_bucket: str = ""
     spaces_endpoint: str = ""
+    spaces_key_prefix: str = ""
 
     # ----- Google / Playwright -----------------------------------------
     google_email: str = ""

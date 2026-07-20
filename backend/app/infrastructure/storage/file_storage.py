@@ -18,15 +18,19 @@ from typing import Optional
 
 from app.infrastructure.config import get_settings
 from app.infrastructure.storage.base import StorageBackend
-from app.core.sessions.event_log import SessionEventLog
+from app.core.sessions.event_log import SessionEvent, SessionEventLog
 from app.infrastructure.utils.helpers import read_json, run_blocking, write_json, write_text
 from app.infrastructure.utils.models import (
     CaptionEntry,
+    LoginLogEntry,
+    MeetingEmbeddingChunk,
     MeetingMetadata,
+    MeetingParticipant,
     MeetingSummary,
     MeetingInsights,
     ParticipantEvent,
     Transcript,
+    ScheduledMeeting,
 )
 from app.auth.models import UserSignup, UserResponse
 from datetime import datetime, timezone
@@ -79,6 +83,9 @@ class FileStorageBackend(StorageBackend):
     async def save_summary(self, session_id: str, summary: MeetingSummary) -> None:
         await run_blocking(write_json, self._dir(session_id) / "summary.json", summary)
 
+    async def save_quick_summary(self, session_id: str, summary: MeetingSummary) -> None:
+        await run_blocking(write_json, self._dir(session_id) / "quick_summary.json", summary)
+
     async def save_insights(self, session_id: str, insights: MeetingInsights) -> None:
         await run_blocking(write_json, self._dir(session_id) / "insights.json", insights)
 
@@ -129,11 +136,72 @@ class FileStorageBackend(StorageBackend):
             return None
         return MeetingSummary(**read_json(path))
 
+    async def load_quick_summary(self, session_id: str) -> Optional[MeetingSummary]:
+        path = self._dir(session_id) / "quick_summary.json"
+        if not path.exists():
+            return None
+        return MeetingSummary(**read_json(path))
+
     async def load_captions(self, session_id: str) -> list[CaptionEntry]:
         path = self._dir(session_id) / "captions.json"
         if not path.exists():
             return []
         return [CaptionEntry(**c) for c in read_json(path)]
+
+    async def load_participant_events(self, session_id: str) -> list[ParticipantEvent]:
+        path = self._dir(session_id) / "participant_timeline.json"
+        if not path.exists():
+            return []
+        return [ParticipantEvent(**event) for event in read_json(path)]
+
+    async def load_participants(self, session_id: str) -> list[MeetingParticipant]:
+        events = await self.load_participant_events(session_id)
+        if not events:
+            meta = await self.load_metadata(session_id)
+            if meta is None:
+                return []
+            return [
+                MeetingParticipant(name=name, source="metadata")
+                for name in meta.unique_participants
+            ]
+
+        roster: dict[str, MeetingParticipant] = {}
+        for event in events:
+            existing = roster.get(event.name)
+            if existing is None:
+                roster[event.name] = MeetingParticipant(
+                    name=event.name,
+                    first_seen=event.timestamp,
+                    last_seen=event.timestamp,
+                    source="captions",
+                )
+                continue
+            if existing.first_seen is None or event.timestamp < existing.first_seen:
+                existing.first_seen = event.timestamp
+            if existing.last_seen is None or event.timestamp > existing.last_seen:
+                existing.last_seen = event.timestamp
+        return sorted(roster.values(), key=lambda item: ((item.first_seen or item.last_seen or datetime.min.replace(tzinfo=timezone.utc)), item.name))
+
+    async def load_embeddings(self, session_id: str) -> list[MeetingEmbeddingChunk]:
+        transcript = await self.load_transcript(session_id)
+        if transcript is None:
+            return []
+        return [
+            MeetingEmbeddingChunk(
+                chunk_index=idx,
+                start_sec=segment.start,
+                end_sec=segment.end,
+                token_count=len(segment.text.split()),
+                content_type="transcript_segment",
+                content_text=segment.text,
+                model_provider="pending",
+                model_name="pending_embedding",
+                embedding_dimension=0,
+                embedding=[],
+            )
+            for idx, segment in enumerate(transcript.segments)
+            if segment.text.strip()
+        ]
 
     async def load_events(self, session_id: str) -> list[dict]:
         """Load the persistent session event log (events.jsonl)."""
@@ -141,6 +209,69 @@ class FileStorageBackend(StorageBackend):
         if not event_log.path.exists():
             return []
         return [e.model_dump(mode="json") for e in event_log.read_all()]
+
+    async def save_session_event(
+        self,
+        session_id: str,
+        event_type: str,
+        payload: dict,
+        *,
+        stage: Optional[str] = None,
+        event_time: Optional[datetime] = None,
+    ) -> None:
+        event_log = SessionEventLog(self._dir(session_id))
+        event = SessionEvent(
+            session_id=session_id,
+            timestamp=event_time or datetime.now(timezone.utc),
+            stage=stage,
+            event_type=event_type,
+            payload=payload,
+        )
+        await run_blocking(event_log.emit, event)
+
+    def _get_scheduled_meetings_file(self) -> Path:
+        return self._root / "scheduled_meetings.json"
+
+    async def save_scheduled_meeting(self, meeting: ScheduledMeeting) -> None:
+        def _sync():
+            path = self._get_scheduled_meetings_file()
+            payload = {"meetings": []}
+            if path.exists():
+                payload = read_json(path)
+
+            meetings = [item for item in payload.get("meetings", []) if item.get("id") != meeting.id]
+            meetings.append(json.loads(meeting.model_dump_json()))
+            payload["meetings"] = meetings
+            write_json(path, payload)
+
+        await run_blocking(_sync)
+
+    async def load_scheduled_meetings(self) -> list[ScheduledMeeting]:
+        path = self._get_scheduled_meetings_file()
+        if not path.exists():
+            return []
+        payload = read_json(path)
+        meetings = []
+        for item in payload.get("meetings", []):
+            try:
+                meetings.append(ScheduledMeeting(**item))
+            except Exception:
+                continue
+        return meetings
+
+    async def delete_scheduled_meeting(self, session_id: str) -> None:
+        def _sync():
+            path = self._get_scheduled_meetings_file()
+            if not path.exists():
+                return
+            payload = read_json(path)
+            payload["meetings"] = [
+                item for item in payload.get("meetings", [])
+                if item.get("id") != session_id
+            ]
+            write_json(path, payload)
+
+        await run_blocking(_sync)
         
     async def delete_meeting(self, session_id: str) -> None:
         """Delete the entire meeting directory from local filesystem."""
@@ -250,3 +381,24 @@ class FileStorageBackend(StorageBackend):
             write_json(logs_file, logs)
         
         await run_blocking(_sync)
+
+    async def load_login_logs(
+        self,
+        employee_id: Optional[str] = None,
+        *,
+        limit: int = 50,
+    ) -> list[LoginLogEntry]:
+        logs_file = self._get_login_logs_file()
+        if not logs_file.exists():
+            return []
+
+        logs = read_json(logs_file)
+        filtered = [
+            item for item in logs
+            if employee_id is None or item.get("employee_id") == employee_id
+        ]
+        filtered.sort(key=lambda item: item.get("login_time") or "", reverse=True)
+        return [
+            LoginLogEntry(**item)
+            for item in filtered[: max(limit, 0)]
+        ]

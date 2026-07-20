@@ -116,6 +116,40 @@ class Transcript(BaseModel):
         return "\n".join(seg.text.strip() for seg in self.segments if seg.text.strip())
 
 
+class MeetingParticipant(BaseModel):
+    """Final participant roster entry for a meeting."""
+
+    name: str
+    first_seen: Optional[datetime] = None
+    last_seen: Optional[datetime] = None
+    source: Optional[str] = None
+
+
+class MeetingEmbeddingChunk(BaseModel):
+    """One persisted chunk row from the vector-ready meeting_embeddings table."""
+
+    chunk_index: int
+    start_sec: Optional[float] = None
+    end_sec: Optional[float] = None
+    token_count: Optional[int] = None
+    content_type: Optional[str] = None
+    content_text: str = ""
+    model_provider: Optional[str] = None
+    model_name: Optional[str] = None
+    embedding_dimension: Optional[int] = None
+    embedding: list[float] = Field(default_factory=list)
+    created_at: Optional[datetime] = None
+
+
+class LoginLogEntry(BaseModel):
+    """One login attempt persisted in login_logs."""
+
+    employee_id: Optional[str] = None
+    status: str
+    login_time: datetime
+    ip_address: Optional[str] = None
+
+
 class MeetingMetadata(BaseModel):
     """Descriptive metadata about a single meeting run."""
 

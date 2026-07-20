@@ -24,7 +24,7 @@ from app.infrastructure.utils.models import CaptionEntry
 
 
 class CaptionListener:
-    """Captures and de-duplicates Meet live captions for one meeting."""
+    """Captures and de-duplicates live captions for one meeting."""
 
     POLL_INTERVAL_SECONDS = 1.0
     COMMIT_AFTER_SECONDS = 2.5  # commit a line once it has been stable this long
@@ -39,6 +39,7 @@ class CaptionListener:
         self._task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
         self._region_found_logged = False
+        self._teams_dom_dump_logged = False
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name=f"captions-{self.session_id}")
@@ -66,6 +67,8 @@ class CaptionListener:
                     last_enable_attempt = now
                     await self._ensure_captions_on()
                 lines = await self._read_caption_lines()
+                if self._is_teams_page() and not lines and not self._teams_dom_dump_logged:
+                    await self._dump_teams_caption_candidates()
                 now = loop.time()
                 self._update_pending(lines, now)
                 self._flush_stable(now)
@@ -82,8 +85,7 @@ class CaptionListener:
             # Teams captions are enabled by the bot's join flow via the More
             # menu; the Meet-specific "c" shortcut and aria-labels below do not
             # apply there, so skip to avoid accidentally toggling them off.
-            page_url = (self.page.url or "").lower()
-            if "teams.microsoft.com" in page_url or "teams.live.com" in page_url:
+            if self._is_teams_page():
                 return
             if await self.page.query_selector('[aria-label*="Turn off captions"]'):
                 return  # already on
@@ -224,7 +226,19 @@ class CaptionListener:
                     return
         self.captions.append(CaptionEntry(speaker=speaker, text=text))
 
+    def _is_teams_page(self) -> bool:
+        try:
+            page_url = (self.page.url or "").lower()
+        except Exception:
+            return False
+        return "teams.microsoft.com" in page_url or "teams.live.com" in page_url
+
     async def _read_caption_lines(self) -> list[tuple[str, str]]:
+        if self._is_teams_page():
+            return await self._read_teams_caption_lines()
+        return await self._read_google_meet_caption_lines()
+
+    async def _read_google_meet_caption_lines(self) -> list[tuple[str, str]]:
         """Return [(speaker, text), ...] currently visible in the caption area.
 
         Primary strategy (robust to Meet's class-name churn): find the
@@ -247,16 +261,6 @@ class CaptionListener:
         participants, while the accessible name attribute stays intact.
         """
         results: list[tuple[str, str]] = []
-
-        # Teams renders captions in a completely different DOM structure than
-        # Meet (no role="region"/avatar rows). Detect the Teams web client by
-        # URL and read its dedicated caption nodes instead.
-        try:
-            page_url = (self.page.url or "").lower()
-        except Exception:
-            page_url = ""
-        if "teams.microsoft.com" in page_url or "teams.live.com" in page_url:
-            return await self._read_teams_caption_lines()
 
         try:
             rows = await self.page.evaluate(
@@ -405,13 +409,75 @@ class CaptionListener:
                 continue
         return results
 
+    async def _dump_teams_caption_candidates(self) -> None:
+        """Log visible Teams DOM nodes that may contain captions/subtitles."""
+        if not self._is_teams_page():
+            return
+        try:
+            candidates = await self.page.evaluate(
+                """
+                () => {
+                    const keywordRe = /(caption|subtitle|transcript|live)/i;
+                    const visible = (el) => {
+                        const rect = el.getBoundingClientRect();
+                        const style = window.getComputedStyle(el);
+                        return (
+                            rect.width > 0 &&
+                            rect.height > 0 &&
+                            style.visibility !== 'hidden' &&
+                            style.display !== 'none'
+                        );
+                    };
+                    const textOf = (el) =>
+                        ((el.innerText || el.textContent || '') + '')
+                            .replace(/\\s+/g, ' ')
+                            .trim();
+                    return Array.from(
+                        document.querySelectorAll(
+                            '[aria-live], [role], [data-tid], [aria-label], [id], div, span'
+                        )
+                    )
+                        .filter((el) => visible(el))
+                        .map((el) => ({
+                            tag: el.tagName,
+                            role: el.getAttribute('role'),
+                            ariaLive: el.getAttribute('aria-live'),
+                            dataTid: el.getAttribute('data-tid'),
+                            ariaLabel: el.getAttribute('aria-label'),
+                            id: el.id || null,
+                            className: typeof el.className === 'string' ? el.className : null,
+                            text: textOf(el),
+                        }))
+                        .filter((item) => {
+                            if (!item.text || item.text.length < 3 || item.text.length > 500) {
+                                return false;
+                            }
+                            const meta = [
+                                item.role,
+                                item.ariaLive,
+                                item.dataTid,
+                                item.ariaLabel,
+                                item.id,
+                                item.className,
+                            ]
+                                .filter(Boolean)
+                                .join(' ');
+                            return keywordRe.test(meta) || keywordRe.test(item.text);
+                        })
+                        .slice(0, 30);
+                }
+                """
+            )
+            self._teams_dom_dump_logged = True
+            self.log.info("Teams caption DOM candidates: %s", candidates)
+        except Exception as exc:
+            self.log.debug("Teams caption DOM dump failed: %s", exc)
+
     async def _read_teams_caption_lines(self) -> list[tuple[str, str]]:
         """Return [(speaker, text), ...] from the Teams live-caption area.
 
-        Teams renders each caption as a node with
-        data-tid="closed-caption-text", wrapped in a chat-message container
-        that carries the speaker's name. This structure is stable across the
-        anonymous teams.live.com web client.
+        Teams renders captions in a DOM that is separate from Meet's caption
+        region. Keep this logic isolated so Meet selectors stay untouched.
         """
         results: list[tuple[str, str]] = []
         try:
@@ -419,26 +485,123 @@ class CaptionListener:
                 """
                 () => {
                     const out = [];
-                    const texts = document.querySelectorAll(
-                        '[data-tid="closed-caption-text"]'
-                    );
-                    texts.forEach((t) => {
-                        const text = (t.innerText || '').trim();
-                        if (!text) return;
-                        let speaker = 'Unknown';
-                        const msg = t.closest(
-                            '.fui-ChatMessageCompact, [class*="ChatMessage"], li'
+                    const seen = new Set();
+                    const visible = (el) => {
+                        if (!el) return false;
+                        const rect = el.getBoundingClientRect();
+                        const style = window.getComputedStyle(el);
+                        return (
+                            rect.width > 0 &&
+                            rect.height > 0 &&
+                            style.visibility !== 'hidden' &&
+                            style.display !== 'none'
                         );
-                        if (msg) {
-                            const author = msg.querySelector(
-                                '[data-tid="author"], [class*="author" i]'
-                            );
-                            if (author && author.innerText) {
-                                speaker = author.innerText.trim();
+                    };
+                    const textOf = (el) =>
+                        ((el?.innerText || el?.textContent || '') + '')
+                            .replace(/\\s+/g, ' ')
+                            .trim();
+                    const looksLikeUiText = (text) => {
+                        const lower = text.toLowerCase();
+                        return [
+                            'captions are on',
+                            'live captions',
+                            'live transcript',
+                            'meeting options',
+                            'more actions',
+                            'mute',
+                            'camera',
+                            'chat',
+                            'participants',
+                        ].some((token) => lower.includes(token));
+                    };
+                    const push = (speaker, text) => {
+                        const cleanText = (text || '').trim();
+                        const cleanSpeaker = (speaker || 'Unknown').trim() || 'Unknown';
+                        if (!cleanText) return;
+                        if (looksLikeUiText(cleanText) && cleanSpeaker === 'Unknown') return;
+                        const key = `${cleanSpeaker}\\n${cleanText}`;
+                        if (seen.has(key)) return;
+                        seen.add(key);
+                        out.push([cleanSpeaker, cleanText]);
+                    };
+                    const findSpeaker = (el) => {
+                        const containers = [
+                            el,
+                            el?.parentElement,
+                            el?.closest('[data-tid*="caption" i]'),
+                            el?.closest('[data-tid*="subtitle" i]'),
+                            el?.closest('[data-tid*="transcript" i]'),
+                            el?.closest('.fui-ChatMessageCompact, [class*="ChatMessage"], li, [role="listitem"], [role="row"]'),
+                        ].filter(Boolean);
+                        const speakerSelectors = [
+                            '[data-tid="author"]',
+                            '[data-tid*="author" i]',
+                            '[data-tid*="speaker" i]',
+                            '[data-tid*="name" i]',
+                            '[class*="author" i]',
+                            '[class*="speaker" i]',
+                        ];
+                        for (const container of containers) {
+                            for (const selector of speakerSelectors) {
+                                const node = container.querySelector(selector);
+                                const text = textOf(node);
+                                if (text && text.length <= 120) {
+                                    return text;
+                                }
                             }
                         }
-                        out.push([speaker, text]);
+                        return 'Unknown';
+                    };
+
+                    // First pass: capture explicit caption-text nodes.
+                    const directTextSelectors = [
+                        '[data-tid="closed-caption-text"]',
+                        '[data-tid*="caption-text" i]',
+                        '[data-tid*="subtitle-text" i]',
+                        '[data-tid*="transcript-text" i]',
+                    ];
+                    document.querySelectorAll(directTextSelectors.join(', ')).forEach((el) => {
+                        if (!visible(el)) return;
+                        const text = textOf(el);
+                        if (!text || text.length > 500) return;
+                        push(findSpeaker(el), text);
                     });
+
+                    // Second pass: inspect visible containers whose attributes
+                    // suggest captions/transcripts, including aria-live regions.
+                    const containerSelectors = [
+                        '[data-tid*="caption" i]',
+                        '[data-tid*="subtitle" i]',
+                        '[data-tid*="transcript" i]',
+                        '[aria-live="polite"]',
+                        '[aria-live="assertive"]',
+                        '[role="log"]',
+                        '[role="status"]',
+                    ];
+                    document.querySelectorAll(containerSelectors.join(', ')).forEach((el) => {
+                        if (!visible(el)) return;
+                        const text = textOf(el);
+                        if (!text || text.length < 3 || text.length > 500) return;
+                        const lines = (el.innerText || '')
+                            .split('\\n')
+                            .map((line) => line.trim())
+                            .filter(Boolean);
+                        if (!lines.length) return;
+                        let speaker = findSpeaker(el);
+                        let spokenLines = lines;
+                        if (speaker !== 'Unknown') {
+                            spokenLines = lines.filter((line) => line !== speaker);
+                        } else if (lines.length >= 2 && lines[0].length <= 120) {
+                            speaker = lines[0];
+                            spokenLines = lines.slice(1);
+                        }
+                        const spoken = spokenLines.join(' ').trim();
+                        if (spoken && spoken !== speaker) {
+                            push(speaker, spoken);
+                        }
+                    });
+
                     return out;
                 }
                 """
